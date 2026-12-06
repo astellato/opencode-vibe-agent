@@ -498,6 +498,12 @@ outstanding per turn: a second bridged call while one is still parked is refused
 a second host-call would be emitted after the first finish, a stream shape the host is not promised to consume; once the
 first park resolves, a later call in the same turn is parked and served normally.
 
+A bridged call that arrives while a native call of the same turn has been announced and has no result yet is not injected
+at once: the injected `finish` closes the request's stream, and the host fails every call the stream left open as a
+missing result, so the native call's real result would reach a step that never saw it. The call waits until the turn's
+native calls have settled, then takes the same checks as any other. The plugin sets no deadline on that wait; a cancel,
+Vibe's MCP bound or the end of the turn refuses it with an `isError` result.
+
 The provider stream that carried the injection ends at the park: the request's stream is closed at the injected
 `finish` whose reason is `tool-calls`, and the turn keeps running detached inside `session/prompt` instead of holding
 that stream open. Holding it open deadlocks, because the host ends the step only when the stream closes, the stream

@@ -730,6 +730,17 @@ describe("the bridge attach", () => {
   })
 })
 
+/** Resolves the parked call through its continuation, then lets the held turn end. */
+async function resolveAndEnd(h: Harness, turn: LiveTurn, toolCallId: string): Promise<void> {
+  const settling = h.settle({
+    prompt: continuation("go", toolCallId, { type: "text", value: "child ses_9 is working" }),
+  })
+  await waitFor(() => (h.sessions.parkCount === 0 ? true : undefined))
+  h.open("end-the-turn")
+  await settling
+  await turn.done
+}
+
 describe("a parked bridged call", () => {
   test("admission reads no policy, the call is injected without providerExecuted, and the in-turn continuation resolves it", async () => {
     const { h, turn1, toolCallId } = await parkedTurn()
@@ -1542,19 +1553,56 @@ describe("a parked bridged call", () => {
     expect(refused.content[0]!.text).toContain("already parked")
     expect(h.sessions.parkCount).toBe(1)
     // The first park still resolves normally on its continuation.
-    const settling = h.settle({
-      prompt: continuation("go", toolCallId, { type: "text", value: "child ses_9 is working" }),
-    })
-    await waitFor(() => (h.sessions.parkCount === 0 ? true : undefined))
-    h.open("end-the-turn")
-    await settling
-    await turn1.done
+    await resolveAndEnd(h, turn1, toolCallId)
     // The continuation's result has to cross the bridge and the child's log after the turn
     // ends, so it is waited for, not assumed: one result is the refusal, two the delivery.
     await waitFor(() => (h.entries("mcp-result").length > 1 ? true : undefined))
     expect(mcpResult(h, 1).content[0]!.text).toContain("ses_9")
     expect(h.sessions.parkCount).toBe(0)
     await h.dispose()
+  })
+
+  test("a native call still running when a bridged call arrives settles before the park is injected", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            // Vibe announces a native call and, before it ends, makes a bridged one in the
+            // same turn: the host closes every call the stream left open when it ends.
+            { call: { id: "n1", tool: "bash", input: { command: "git status" } } },
+            ...BRIDGED_CALL,
+            { gate: "native-done" },
+            { update: { id: "n1", status: "completed", text: "clean" } },
+            { gate: "end-the-turn" },
+            { text: "done" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    try {
+      const turn1 = h.driveLive({ prompt: userPrompt("go") })
+      // Green: the bridged call waits on the native one. Red: it is injected at once.
+      await waitFor(() => (h.events.some((e) => e.event === "park.waiting" || e.event === "park.injected") ? true : undefined))
+      expect(parkInjected(h)).toBe(0)
+      expect(hostCallCount(turn1)).toBe(0)
+      expect(parts(turn1.parts, "finish")).toHaveLength(0)
+      h.open("native-done")
+      const toolCallId = await parked(turn1)
+      // The stream closes the native call with its own result before the injected call,
+      // so no call is left open for the host to fail as a missing result.
+      const order = turn1.parts.map((part) =>
+        part.type === "tool-result" ? `result:${part.toolCallId}` : part.type === "tool-call" ? `call:${part.toolCallId}` : part.type,
+      )
+      expect(order.indexOf("call:n1")).toBeGreaterThanOrEqual(0)
+      expect(order.indexOf("result:n1")).toBeGreaterThan(order.indexOf("call:n1"))
+      expect(order.indexOf(`call:${toolCallId}`)).toBeGreaterThan(order.indexOf("result:n1"))
+      expect(order.indexOf("finish")).toBeGreaterThan(order.indexOf(`call:${toolCallId}`))
+      await resolveAndEnd(h, turn1, toolCallId)
+    } finally {
+      await h.dispose()
+    }
   })
 })
 

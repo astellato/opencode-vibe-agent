@@ -657,6 +657,11 @@ export class Sessions {
   private readonly parks = new Map<string, Park>()
   private parkSeq = 0
   /**
+   * Bridged calls that arrived while a native call of the same turn was still running,
+   * oldest first. Each is injected once the native calls have their results (§4.6).
+   */
+  private readonly waiting: Array<{ sessionID: string; call: BridgeCall; transport: BridgeTransport }> = []
+  /**
    * Plans published so far, so no two `todowrite` ids repeat within one plugin
    * instance (§3.6). It lives on `Sessions`, not on the turn, for the same reason
    * `parkSeq` does: the panel outlives the turn that last wrote it.
@@ -2356,6 +2361,20 @@ export class Sessions {
     const failure = status === "failed"
     if (!call.bridged) {
       live.emit({ type: "tool-result", id, tool: call.tool, text: resultText(update, failure), isError: failure })
+      this.releaseWaiting(live)
+    }
+  }
+
+  /**
+   * Hands the waiting bridged calls of this turn back to the park path once its last native
+   * call has its result. Each goes through every check again: the first injects, and a
+   * second is refused by the one-park rule like a call that arrived after it.
+   */
+  private releaseWaiting(live: Live): void {
+    if ([...live.calls.values()].some((open) => !open.bridged && !open.settled)) return
+    for (const held of this.waiting.filter((one) => one.sessionID === live.sessionID)) {
+      this.waiting.splice(this.waiting.indexOf(held), 1)
+      this.onBridgeCall(held.sessionID, held.call, held.transport)
     }
   }
 
@@ -2577,6 +2596,16 @@ export class Sessions {
       this.note("park.refused", { sessionID, tool: call.tool, reason: "no live turn" })
       return
     }
+    // A native call the stream announced and has not settled would be left open by the
+    // park's `tool-calls` finish: the host closes it as a missing result and the real
+    // result later arrives for a call the next step never saw. The park waits for those
+    // results, and the plugin adds no deadline of its own: Vibe's MCP bound still ends
+    // the wait (§4.6).
+    if ([...live.calls.values()].some((open) => !open.bridged && !open.settled)) {
+      this.waiting.push({ sessionID, call, transport })
+      this.note("park.waiting", { sessionID, tool: call.tool, rpcId: call.rpcId })
+      return
+    }
     // One outstanding park per turn: a second park would be emitted after the
     // first finish, a stream shape the host is not promised to consume while the
     // first call is still outstanding, so the second call may never execute and
@@ -2627,14 +2656,24 @@ export class Sessions {
     this.note("park.injected", { sessionID, toolCallId: park.toolCallId, tool: call.tool, rpcId: call.rpcId })
   }
 
+  /** One refusal, as the MCP result Vibe reads: an `isError` block, never a JSON-RPC error (§4.6). */
+  private refuseBridged(transport: BridgeTransport, rpcId: string, text: string): void {
+    transport.reply(rpcId, { ok: false, isError: true, content: [{ type: "text", text }] })
+  }
+
   /** Vibe abandoned the call (`notifications/cancelled`). */
   private onBridgeCancel(sessionID: string, rpcId: string): void {
+    const at = this.waiting.findIndex((held) => held.sessionID === sessionID && held.call.rpcId === rpcId)
+    if (at >= 0) this.waiting.splice(at, 1)
     const park = this.parks.get(`${sessionID}|${rpcId}`)
     if (park) this.onAbandon(park, "cancelled")
   }
 
   /** The bridge's transport closed: its parks die with it, nobody else's. */
   private onBridgeClose(transport: BridgeTransport): void {
+    for (let at = this.waiting.length - 1; at >= 0; at--) {
+      if (this.waiting[at]!.transport.id === transport.id) this.waiting.splice(at, 1)
+    }
     for (const park of [...this.parks.values()]) {
       if (park.transport.id === transport.id) this.onAbandon(park, "client_disconnect")
     }
@@ -2669,6 +2708,15 @@ export class Sessions {
 
   /** Fails every still-injected park of one session (or all, when undefined). */
   private abandonParks(sessionID: string | undefined, reason: string): void {
+    for (const held of this.waiting.filter((one) => sessionID === undefined || one.sessionID === sessionID)) {
+      this.waiting.splice(this.waiting.indexOf(held), 1)
+      this.refuseBridged(
+        held.transport,
+        held.call.rpcId,
+        `vibe-agent: the bridged call ${held.call.tool} was waiting for a native call of its turn and the turn ended (${reason}), so it was refused and nothing ran.`,
+      )
+      this.note("park.refused", { sessionID: held.sessionID, tool: held.call.tool, reason: "turn ended while waiting" })
+    }
     for (const park of [...this.parks.values()]) {
       if (sessionID === undefined || park.sessionID === sessionID) this.onAbandon(park, reason)
     }

@@ -28,6 +28,11 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A bridged host call made while a native call of the same turn is still running waits for that call's result before it
+  is injected. The injected call closes the request's stream, and a native call left open there was failed by OpenCode
+  as a missing result; its real result then arrived for a call the next step did not know, ending the session turn with
+  `Tool result before call`. The wait has no deadline of its own: Vibe's MCP bound, a cancel or the end of the turn
+  ends it, and the call is then refused with an `isError` result.
 - A failed discovery no longer leaves a provider registered with an empty model list and no explanation. The refresh's
   catch printed `discovery.failed` only when the error's own message could be read, so a rejection with an unreadable
   shape — a null prototype, a throwing `cause` getter, an empty message — reached the silent catch around the refresh and
