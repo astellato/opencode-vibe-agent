@@ -14,6 +14,8 @@
 //     "identity": { "id": "user-1" }, // _identity/read answer
 //     "account": { "status": "ready", "plan": { "kind": "chat", ... }, ... },
 //     "accountByModel": { "m1": { ... } },  // _account/read answer for the *current* model
+//     "accountReads": [ { ... }, ... ],      // one _account/read answer per read, in order;
+//                                     // the last one answers every read after it
 //     "failIdentity": true,           // _identity/read answers an error
 //     "failAccount": true,            // _account/read answers an error
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
@@ -345,6 +347,11 @@ interface Script {
   readonly identity?: Record<string, unknown>
   readonly account?: Record<string, unknown>
   readonly accountByModel?: Readonly<Record<string, Record<string, unknown>>>
+  /**
+   * One answer per `_account/read`, in order, the last repeating: Vibe reads billing afresh
+   * on every call, so a budget view one read lost can be present on the next.
+   */
+  readonly accountReads?: ReadonlyArray<NonNullable<Script["account"]>>
   readonly failIdentity?: boolean
   readonly failAccount?: boolean
   /**
@@ -485,6 +492,8 @@ const models = script.models?.length
 let currentModel = models[0]!.id
 let currentThinking = models[0]!.thinking?.[0]
 let currentMode = "accept-edits"
+/** How many `_account/read` requests this child has answered, for `accountReads`. */
+let accountReadCount = 0
 let catalogLoaded = false
 let cancelled = false
 /**
@@ -1300,9 +1309,13 @@ async function handle(line: string): Promise<void> {
       // Vibe builds the view from the session's *active* model, so a per-model
       // answer is what a stale lookup would read from the previous selection.
       const byModel = script.accountByModel?.[currentModel]
+      const sequence = script.accountReads
+      const byRead = sequence?.[Math.min(accountReadCount, sequence.length - 1)]
+      accountReadCount += 1
       send({
         id,
         result: byModel ??
+          byRead ??
           script.account ?? {
             status: "ready",
             plan: { kind: "chat", name: "PRO", title: "Pro" },

@@ -545,6 +545,19 @@ export class Refused extends Error {
   }
 }
 
+/**
+ * The account answer carried no budget view, so pay-as-you-go is neither confirmed off nor
+ * reported on. Vibe drops the view when its billing reads miss their grace after whoami or
+ * either of them fails (`vibe/app_server/_account.py` `_settled`, `_billing.py`), and it reads
+ * billing afresh on every `_account/read`, so this one refusal is worth reading again (§5).
+ */
+export class Unconfirmed extends Refused {
+  constructor(message: string) {
+    super(message)
+    this.name = "Unconfirmed"
+  }
+}
+
 /** The one refusal of a turn the fence already stopped. */
 function cancelled(): Refused {
   return new Refused("vibe-agent: the request was cancelled")
@@ -553,6 +566,8 @@ function cancelled(): Refused {
 const SUBSCRIPTION_PLAN = "chat"
 const VIBE_KEY_SCOPE = "vibe"
 const ORGANISATION_PLAN_TITLE = "Team"
+/** `_account/read` attempts while the answer carries no budget view (§5). */
+const ACCOUNT_READS = 3
 
 /**
  * The identity answer of §5: an account with an id. Every Mistral account reports a
@@ -616,11 +631,11 @@ export function decideAllowance(account: Record<string, unknown>): void {
   }
   const budget = account.budget
   if (!budget || typeof budget !== "object") {
-    throw new Refused(
+    throw new Unconfirmed(
       "vibe-agent: Vibe could not confirm that pay-as-you-go is off for this account; this provider refuses to " +
-        "run without that confirmation. Check the account at admin.mistral.ai, confirm pay-as-you-go is off, " +
-        "then retry. The account answer carried no budget view, which is what Vibe reports when its billing " +
-        "read fails or exceeds its grace period, and also when the plan has no Vibe budget to report.",
+        "run without that confirmation. The account answer carried no budget view, which is what Vibe reports " +
+        "when its billing read fails or exceeds its grace period, and also when the plan has no Vibe budget to " +
+        "report. Retry; if it persists, check the account at admin.mistral.ai and confirm pay-as-you-go is off.",
     )
   }
   const payg = (budget as Record<string, unknown>).paygEnabled
@@ -2153,13 +2168,43 @@ export class Sessions {
       const account = client.readAccount(sessionId)
       void account.catch(() => {})
       requireIdentity(await identity)
-      decideAllowance(await account)
+      await this.confirmAccount(client, entry, live, sessionId, account)
     } catch (error) {
       if (live.fenced.value) throw cancelled()
       if (error instanceof Refused) throw error
       throw new Refused(`vibe-agent: the credential check failed, so the request is refused (${sanitize(error, 400)})`)
     }
     entry.checkedModel = key
+  }
+
+  /**
+   * The account half of the §5 gate. An answer without a budget view is read again, up to
+   * `ACCOUNT_READS` reads in all: Vibe loses that view to a slow or failed billing read and
+   * reads billing afresh each time. Every other refusal is final on the first answer, and
+   * only an answer that confirms pay-as-you-go is off admits the turn.
+   */
+  private async confirmAccount(
+    client: AcpClient,
+    entry: Entry,
+    live: Live,
+    sessionId: string,
+    first: ReturnType<AcpClient["readAccount"]>,
+  ): Promise<void> {
+    let account = first
+    for (let read = 1; ; read += 1) {
+      try {
+        decideAllowance(await account)
+        return
+      } catch (error) {
+        if (!(error instanceof Unconfirmed)) throw error
+        if (read >= ACCOUNT_READS) {
+          throw new Unconfirmed(`${error.message} Vibe answered without a budget view after ${read} account reads.`)
+        }
+      }
+      if (live.fenced.value) throw cancelled()
+      this.note("account.reread", { sessionID: entry.sessionID, read: read + 1 })
+      account = client.readAccount(sessionId)
+    }
   }
 
   // -------------------------------------------------------------------- stream

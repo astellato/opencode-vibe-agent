@@ -544,6 +544,10 @@ skill folder. The entry is the frontmatter split off the body, the pairing the h
   identity id, and not the organisation-managed chat plan `Team` (personal accounts also report their own workspace
   and organisation); a budget view with `paygEnabled === false` exactly. Anything missing, malformed or unknown fails
   closed before any prompt. Pay-as-you-go must be disabled in the account settings.
+- An `account/read` answer without a budget view is read again, up to three reads in all, before the turn is refused.
+  Vibe drops that view when its billing reads miss their two-second grace after whoami or either of them fails, and it
+  reads billing afresh on every call. Only an answer that carries the view with `paygEnabled === false` admits the turn;
+  every other refusal is final on the first answer, and a cancel between reads ends the check.
 - Honest ACP client identity; no paid-API fallback; the host retry veto stays.
 
 ## 6. Documented limitations
