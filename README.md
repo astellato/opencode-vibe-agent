@@ -228,6 +228,8 @@ extensions — `_identity/read` and `_account/read` — and requires all of:
   `apiKey` at all, which is Vibe's own user token;
 - **`budget.paygEnabled === false`**, literally. A budget view that is absent or malformed is not evidence that
   pay-as-you-go is off, so the request is refused before any prompt rather than risk billing past the allowance.
+  Vibe omits the budget view when its billing read is slow or fails, so an answer without one is read again, up to
+  three times, before the request is refused.
 
 Anything missing or malformed fails closed. What the gate does **not** verify is the remaining allowance: Vibe enforces
 that itself and a quota error surfaces as Vibe reports it.

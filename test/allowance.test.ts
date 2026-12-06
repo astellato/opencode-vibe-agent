@@ -5,7 +5,7 @@
 // credential — the fake reports what Vibe's own `account/read` would.
 
 import { describe, expect, test } from "bun:test"
-import { decideAllowance, requireIdentity, Refused } from "../src/acp/sessions.ts"
+import { decideAllowance, requireIdentity, Refused, Unconfirmed } from "../src/acp/sessions.ts"
 import { conversation, harness, settleTurn, userPrompt } from "./lib/harness.ts"
 
 /** The budget every admitted fixture carries: literally `paygEnabled: false`. */
@@ -70,6 +70,73 @@ describe("the allowance", () => {
     expect(() => decideAllowance({ ...CHAT, budget: null })).toThrow(/could not confirm/)
     // Only the literal `false` is evidence, so a string is not.
     expect(() => decideAllowance({ ...CHAT, budget: { ...NO_PAYG, paygEnabled: "false" } })).toThrow()
+  })
+
+  test("only an absent budget view is unconfirmed; every other refusal is final", () => {
+    const thrown = (account: Parameters<typeof decideAllowance>[0]): Error | undefined => {
+      try {
+        decideAllowance(account)
+      } catch (error) {
+        return error instanceof Error ? error : undefined
+      }
+      return undefined
+    }
+    expect(thrown({ ...CHAT, budget: undefined })).toBeInstanceOf(Unconfirmed)
+    expect(thrown({ ...CHAT, budget: null })).toBeInstanceOf(Unconfirmed)
+    for (const account of [
+      { ...CHAT, budget: { ...NO_PAYG, paygEnabled: true } },
+      { ...CHAT, budget: { ...NO_PAYG, paygEnabled: undefined } },
+      { ...CHAT, status: "unavailable", budget: undefined },
+      { ...CHAT, plan: { kind: "api" }, budget: undefined },
+    ]) {
+      const error = thrown(account)
+      expect(error).toBeInstanceOf(Refused)
+      expect(error).not.toBeInstanceOf(Unconfirmed)
+    }
+  })
+})
+
+describe("a budget view the account read lost is read again", () => {
+  // Vibe drops the budget view when its billing pair misses a 2 s grace after whoami or
+  // either request fails (`vibe/app_server/_account.py` `_settled`, `_billing.py`), and it
+  // reads billing afresh on every `_account/read`. Only a read that carries the view with
+  // `paygEnabled === false` admits the turn (§5).
+  const LOST = { ...CHAT, budget: undefined }
+  const reads = (h: ReturnType<typeof harness>, method: string): number =>
+    h.entries("recv").filter((entry) => entry.method === method).length
+
+  test("a later read that confirms pay-as-you-go is off admits the turn", async () => {
+    const h = harness({ accountReads: [LOST, CHAT], turns: [[{ text: "ok" }]] })
+    const result = await h.settle({ prompt: userPrompt("go") })
+    expect(result.error).toBeUndefined()
+    expect(reads(h, "_account/read")).toBe(2)
+    // The identity answer does not depend on billing, so it is not read again.
+    expect(reads(h, "_identity/read")).toBe(1)
+    expect(h.prompts()).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("three reads without a budget view refuse the turn before any prompt", async () => {
+    const h = harness({ account: LOST, turns: [[{ text: "must not run" }]] })
+    const result = await h.settle({ prompt: userPrompt("go") })
+    expect(result.error).toBeInstanceOf(Refused)
+    expect(String(result.error)).toMatch(/could not confirm/)
+    expect(String(result.error)).toMatch(/after 3 account reads/)
+    expect(reads(h, "_account/read")).toBe(3)
+    expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("a read that reports pay-as-you-go on is final", async () => {
+    const h = harness({
+      accountReads: [{ ...CHAT, budget: { ...NO_PAYG, paygEnabled: true } }, CHAT],
+      turns: [[{ text: "must not run" }]],
+    })
+    const result = await h.settle({ prompt: userPrompt("go") })
+    expect(String(result.error)).toMatch(/pay-as-you-go is enabled/)
+    expect(reads(h, "_account/read")).toBe(1)
+    expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
   })
 })
 

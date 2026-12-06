@@ -28,6 +28,10 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
+- A credential check whose account answer carries no budget view reads the account again, up to three reads in all,
+  before it refuses with "Vibe could not confirm that pay-as-you-go is off". Vibe drops the budget view when its billing
+  reads miss their two-second grace after whoami or either of them fails, so one slow billing request refused a turn on
+  an account with pay-as-you-go off. A turn still runs only on an answer that confirms pay-as-you-go is off.
 - A failed discovery no longer leaves a provider registered with an empty model list and no explanation. The refresh's
   catch printed `discovery.failed` only when the error's own message could be read, so a rejection with an unreadable
   shape — a null prototype, a throwing `cause` getter, an empty message — reached the silent catch around the refresh and
