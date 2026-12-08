@@ -468,6 +468,8 @@ line, and for the rejected-image note that became the per-drop warning.
 - **The tarball ships `docs/DEVELOPMENT.md`.** `CONTRIBUTING.md` sends a contributor there for the developer loops, and
   the file was not in the package's own file list, so an installed copy carried a link to a document it did not
   contain. The rest of the file list is unchanged.
+- The credential gate retries an account read that omits its budget view, up to three reads in all. A missing view
+  still refuses the turn if all three reads omit it.
 
 ## [0.4.1] — 2026-12-08
 
