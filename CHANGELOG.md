@@ -4,6 +4,13 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- Bridged host calls wait for native tool results before closing the current OpenCode step. This keeps a native call
+  and its result in the same step even when Vibe starts the host call before the native call finishes.
+
 ## [0.4.1] — 2026-12-08
 
 ### Changed

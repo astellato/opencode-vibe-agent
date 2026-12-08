@@ -1580,6 +1580,48 @@ describe("a parked bridged call", () => {
   })
 })
 
+test("a native call settles before a waiting bridged call closes the stream", async () => {
+  const h = harness(
+    {
+      turns: [
+        [
+          { call: { id: "n1", tool: "bash", input: { command: "git status" } } },
+          ...BRIDGED_CALL,
+          { gate: "native-done" },
+          { update: { id: "n1", status: "completed", text: "clean" } },
+          { gate: "end-the-turn" },
+          { text: "done" },
+        ],
+      ],
+    },
+    { hostTools: ["subagent"] },
+  )
+  try {
+    await h.ready()
+    const turn = h.driveLive({ prompt: userPrompt("go") })
+    await waitFor(() =>
+      h.events.some((event) => event.event === "park.waiting" || event.event === "park.injected") || undefined,
+    )
+    expect(parkInjected(h)).toBe(0)
+    h.open("native-done")
+    const toolCallId = await parked(turn)
+    const order = turn.parts.flatMap((part) => {
+      if (part.type === "tool-call" || part.type === "tool-result") return [`${part.type}:${part.toolCallId}`]
+      return part.type === "finish" ? [part.type] : []
+    })
+    expect(order).toEqual(["tool-call:n1", "tool-result:n1", `tool-call:${toolCallId}`, "finish"])
+    const settling = h.settle({ prompt: continuation("go", toolCallId, { type: "text", value: "resolved" }) })
+    await waitFor(() => (h.sessions.parkCount === 0 ? true : undefined))
+    h.open("end-the-turn")
+    await settling
+    await turn.done
+  } finally {
+    h.open("native-done")
+    h.open("end-the-turn")
+    await h.dispose()
+  }
+})
+
 describe("the wake ledger", () => {
   test("two rounds of the same child, distinct notification ids, are both delivered", async () => {
     const h = harness({ turns: [[{ text: "one" }], [{ text: "two" }]] }, { hostTools: ["subagent"] })

@@ -798,6 +798,11 @@ outstanding per turn: a second bridged call while one is still parked is refused
 a second host-call would be emitted after the first finish, a stream shape the host is not promised to consume; once the
 first park resolves, a later call in the same turn is parked and served normally.
 
+A bridged call waits while the current stream has unresolved native calls. Their results reach the stream before the
+park closes it, so the host sees each native call and its result in the same request. Waiting calls are reconsidered
+in arrival order, under the same one-park rule and Vibe's existing MCP bound. A cancel or transport close drops the
+waiting call; a turn that ends while the call is waiting refuses it as an `isError` result.
+
 The provider stream that carried the injection ends at the park: the request's stream is closed at the injected
 `finish` whose reason is `tool-calls`, and the turn keeps running detached inside `session/prompt` instead of holding
 that stream open. Holding it open deadlocks, because the host ends the step only when the stream closes, the stream

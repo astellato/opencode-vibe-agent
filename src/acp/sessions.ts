@@ -1279,6 +1279,8 @@ export class Sessions {
   private bridge?: Bridge
   /** Parked bridged calls, keyed `sessionID|rpcId`. */
   private readonly parks = new Map<string, Park>()
+  /** Bridged calls waiting for their turn's native results, in arrival order (§4.6). */
+  private readonly waiting = new Map<string, { sessionID: string; call: BridgeCall; transport: BridgeTransport }>()
   private parkSeq = 0
   /**
    * Forms this activation is waiting on, keyed `sessionID|formID` (§4.7). They
@@ -3840,6 +3842,21 @@ export class Sessions {
     const failure = status === "failed"
     if (!call.bridged) {
       live.emit({ type: "tool-result", id, tool: call.tool, text: resultText(update, failure), isError: failure })
+      if (this.waiting.size > 0) this.releaseWaiting(live)
+    }
+  }
+
+  private nativeCallsOpen(live: Live): boolean {
+    return [...live.calls.values()].some((call) => !call.bridged && !call.settled)
+  }
+
+  /** Recheck admission once the last native result has reached the stream (ARCHITECTURE §4.6). */
+  private releaseWaiting(live: Live): void {
+    if (this.nativeCallsOpen(live)) return
+    for (const [key, held] of this.waiting) {
+      if (held.sessionID !== live.sessionID) continue
+      this.waiting.delete(key)
+      this.onBridgeCall(held.sessionID, held.call, held.transport)
     }
   }
 
@@ -4240,10 +4257,18 @@ export class Sessions {
       this.note("park.refused", { sessionID, tool: call.tool, reason: "one outstanding park per turn" })
       return
     }
+    // The host treats an open native call as missing a result if the park finishes the
+    // stream first. Wait for those results within Vibe's existing MCP bound (§4.6).
+    const key = `${sessionID}|${call.rpcId}`
+    if (this.nativeCallsOpen(live)) {
+      this.waiting.set(key, { sessionID, call, transport })
+      this.note("park.waiting", { sessionID, tool: call.tool, rpcId: call.rpcId })
+      return
+    }
     const host = RESOURCE_FIELDS[call.tool]
     const resource = host === undefined ? undefined : valueOf(call.input, host.field)
     const park: Park = {
-      key: `${sessionID}|${call.rpcId}`,
+      key,
       sessionID,
       rpcId: call.rpcId,
       toolCallId: `host-${++this.parkSeq}`,
@@ -4270,12 +4295,17 @@ export class Sessions {
 
   /** Vibe abandoned the call (`notifications/cancelled`). */
   private onBridgeCancel(sessionID: string, rpcId: string): void {
-    const park = this.parks.get(`${sessionID}|${rpcId}`)
+    const key = `${sessionID}|${rpcId}`
+    this.waiting.delete(key)
+    const park = this.parks.get(key)
     if (park) this.onAbandon(park, "cancelled")
   }
 
   /** The bridge's transport closed: its parks die with it, nobody else's. */
   private onBridgeClose(transport: BridgeTransport): void {
+    for (const [key, held] of this.waiting) {
+      if (held.transport.id === transport.id) this.waiting.delete(key)
+    }
     for (const park of [...this.parks.values()]) {
       if (park.transport.id === transport.id) this.onAbandon(park, "client_disconnect")
     }
@@ -4308,8 +4338,15 @@ export class Sessions {
     if (entry?.live && !entry.live.fenced.value) void this.fence(entry.live, `bridged call abandoned (${reason})`)
   }
 
-  /** Fails every still-injected park of one session (or all, when undefined). */
+  /** Refuses waiting calls and fails injected parks of one session (or all, when undefined). */
   private abandonParks(sessionID: string | undefined, reason: string): void {
+    for (const [key, { sessionID: heldSession, call, transport }] of this.waiting) {
+      if (sessionID !== undefined && sessionID !== heldSession) continue
+      this.waiting.delete(key)
+      const text = `vibe-agent: the bridged call ${call.tool} was waiting for a native call when its turn ended (${reason}), so it was refused and nothing ran.`
+      transport.reply(call.rpcId, { ok: false, isError: true, content: [{ type: "text", text }] })
+      this.note("park.refused", { sessionID: heldSession, tool: call.tool, reason: "turn ended while waiting" })
+    }
     for (const park of [...this.parks.values()]) {
       if (sessionID === undefined || park.sessionID === sessionID) this.onAbandon(park, reason)
     }
