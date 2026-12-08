@@ -916,7 +916,8 @@ written. Nothing here runs a tool, reads a file or opens a terminal.
   and `account/read` and requires: an identity id; status `ready`; plan kind `chat`; an API-key view absent or of scope
   `vibe`; not the organisation-managed chat plan `Team` (personal accounts also report their own workspace and
   organisation); and a budget view whose `paygEnabled` is a literal boolean. Anything missing, malformed or unknown fails
-  closed before any prompt.
+  closed before any prompt. The initial gate retries only an absent budget view, up to three account reads in all,
+  because Vibe can lose that view when its billing reads fail or exceed their grace. Identity is read only once.
 - Billing follows the account. `budget.paygEnabled` is read and never refused: a top-up its owner switched on is the
   allowance the account runs on, and Mistral bills whatever passes 100% of the subscription allowance to it. A budget
   view that is absent or malformed still fails closed, and so does a `paygEnabled` that is not a literal boolean, with

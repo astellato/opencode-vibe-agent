@@ -10,6 +10,8 @@ All notable changes to this project are documented here. The format follows
 
 - Bridged host calls wait for native tool results before closing the current OpenCode step. This keeps a native call
   and its result in the same step even when Vibe starts the host call before the native call finishes.
+- The credential gate retries an account read that omits its budget view, up to three reads in all. A missing view
+  still refuses the turn if all three reads omit it.
 
 ## [0.4.1] — 2026-12-08
 

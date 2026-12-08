@@ -1035,6 +1035,9 @@ export class Refused extends Error {
   }
 }
 
+/** Vibe can omit the budget when its billing reads fail or exceed their grace (ARCHITECTURE §5). */
+class MissingBudget extends Refused {}
+
 /** The one refusal of a turn the fence already stopped. */
 function cancelled(): Refused {
   return new Refused("vibe-agent: the request was cancelled")
@@ -1053,6 +1056,7 @@ function refusedLine(message: string): NoticeOptions {
 const SUBSCRIPTION_PLAN = "chat"
 const VIBE_KEY_SCOPE = "vibe"
 const ORGANISATION_PLAN_TITLE = "Team"
+const ACCOUNT_READS = 3
 
 /**
  * What one `account/read` answer says about the allowance (§5): the share of the subscription
@@ -1192,8 +1196,8 @@ export function decideAllowance(account: Record<string, unknown>): Balance {
     }
   }
   const budget = account.budget
-  if (!budget || typeof budget !== "object") {
-    throw new Refused(
+  if (budget === undefined || budget === null) {
+    throw new MissingBudget(
       "vibe-agent: Vibe could not read a budget view for this account, so which allowance a turn draws on " +
         "cannot be established, and this provider refuses to run without it. Check the account at " +
         "admin.mistral.ai, then retry. The account answer carried no budget view, which is what Vibe reports " +
@@ -3548,7 +3552,7 @@ export class Sessions {
       // What this turn draws on, kept for the guard and for the read that follows the turn (§5):
       // the gate answered a question about the credential and the plan, and it hands back the
       // allowance it read on the way, so one answer serves both.
-      this.record(entry, decideAllowance(await account))
+      this.record(entry, await this.confirmAccount(client, entry, live, sessionId, account))
       this.note("allowance.checked", { sessionID: entry.sessionID, model: key })
     } catch (error) {
       if (live.fenced.value) throw cancelled()
@@ -3566,6 +3570,30 @@ export class Sessions {
       throw refusal
     }
     entry.checkedModel = key
+  }
+
+  /** Vibe reads billing afresh on every account read, so only an absent budget earns a retry (§5). */
+  private async confirmAccount(
+    client: AcpClient,
+    entry: Entry,
+    live: Live,
+    sessionId: string,
+    first: ReturnType<AcpClient["readAccount"]>,
+  ): Promise<Balance> {
+    let account = first
+    for (let read = 1; ; read += 1) {
+      try {
+        return decideAllowance(await account)
+      } catch (error) {
+        if (!(error instanceof MissingBudget)) throw error
+        if (read >= ACCOUNT_READS) {
+          throw new Refused(`${error.message} Vibe answered without a budget view after ${read} account reads.`)
+        }
+      }
+      if (live.fenced.value) throw cancelled()
+      this.note("account.reread", { sessionID: entry.sessionID, read: read + 1 })
+      account = client.readAccount(sessionId)
+    }
   }
 
   /**

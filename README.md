@@ -314,8 +314,9 @@ extensions — `_identity/read` and `_account/read` — and requires all of:
   not a boolean — is refused before any prompt, with the value named, because following the account means being able to
   read it.
 
-Anything missing or malformed fails closed. Pay-as-you-go is otherwise the account's own setting, and Mistral enforces
-the allowance. The plugin reads the account again after every turn it completes, so a turn that spends the allowance
+Anything missing or malformed fails closed. If Vibe omits the budget view during the credential check, the plugin
+reads the account up to three times before refusing the turn. Pay-as-you-go is otherwise the account's own setting,
+and Mistral enforces the allowance. The plugin reads the account again after every turn it completes, so a turn that spends the allowance
 past 100% with the top-up on is reported once per allowance period (a log line and a toast) instead of billing silently.
 With the top-up off, the same turn is refused by Mistral, and the plugin turns that refusal into the sentence that names
 the dashboard switch and the day the allowance resets. [`allowPayg: false`](#the-configuration-file) refuses the turn
