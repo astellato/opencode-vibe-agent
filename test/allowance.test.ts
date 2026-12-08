@@ -101,14 +101,15 @@ describe("the allowance", () => {
 
 describe("A3 the gate runs before any prompt", () => {
   const refused = [
-    ["an absent budget", { ...CHAT, budget: undefined }, /budget view/],
-    ["a malformed budget", { ...CHAT, budget: { paygEnabled: "no" } }, /budget\.paygEnabled/],
-    ["an API plan", { ...CHAT, plan: { kind: "api" } }, /plan kind/],
-    ["an unavailable account", { ...CHAT, status: "unavailable" }, /account status/],
-    ["a namespace key", { ...CHAT, apiKey: { scope: "workspace" } }, /scope/],
+    ["an absent budget", { ...CHAT, budget: undefined }, /budget view.*after 3 account reads/, 3],
+    ["an invalid budget shape", { ...CHAT, budget: "invalid" }, /budget view is a shape/, 1],
+    ["a malformed budget", { ...CHAT, budget: { paygEnabled: "no" } }, /budget\.paygEnabled/, 1],
+    ["an API plan", { ...CHAT, plan: { kind: "api" }, budget: undefined }, /plan kind/, 1],
+    ["an unavailable account", { ...CHAT, status: "unavailable", budget: undefined }, /account status/, 1],
+    ["a namespace key", { ...CHAT, apiKey: { scope: "workspace" }, budget: undefined }, /scope/, 1],
   ] as const
 
-  for (const [name, account, message] of refused) {
+  for (const [name, account, message, reads] of refused) {
     test(`${name} never reaches a prompt`, async () => {
       const h = harness({ account, turns: [[{ text: "must not run" }]] })
       const result = await h.settle({ prompt: userPrompt("go") })
@@ -116,9 +117,27 @@ describe("A3 the gate runs before any prompt", () => {
       expect(String((result.error as Error).message)).toMatch(message)
       // The gate is what stopped it: the session opened, nothing was prompted.
       expect(h.prompts()).toHaveLength(0)
+      expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(reads)
       await h.dispose()
     })
   }
+
+  test("a retry can recover a missing budget without repeating the identity check", async () => {
+    const h = harness({
+      accountByRead: [{ ...CHAT, budget: undefined }, CHAT],
+      turns: [[{ text: "ok" }]],
+    })
+    try {
+      const result = await h.settle({ prompt: userPrompt("go") })
+      expect(result.error).toBeUndefined()
+      const readsAndPrompt = h.entries("recv").map((entry) => entry.method).filter(
+        (method) => method === "_identity/read" || method === "_account/read" || method === "session/prompt",
+      )
+      expect(readsAndPrompt).toEqual(["_identity/read", "_account/read", "_account/read", "session/prompt", "_account/read"])
+    } finally {
+      await h.dispose()
+    }
+  })
 
   test("a managed deployment never reaches a prompt", async () => {
     const h = harness({ account: { ...CHAT, plan: { kind: "chat", name: "TEAM", title: "Team" } }, turns: [[{ text: "no" }]] })
