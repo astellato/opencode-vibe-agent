@@ -1,4 +1,4 @@
-// The one temp root every test in this run writes under (CONTRIBUTING "Verification").
+// The one temp root every test in this run writes under (CONTRIBUTING "Tests and the fake runtime").
 //
 // `bunfig.toml` preloads this before any test module loads, so the redirect reaches
 // every `tmpdir()` call there is — the harness's, each fixture's, the fake agent's and

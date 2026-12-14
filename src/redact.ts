@@ -22,7 +22,12 @@ const BEARER = /\b([A-Za-z0-9_]*(?:bearer|token|key|secret|password))(\s*[:=]\s*
  * needs a naming word beside the value) nor the length rule (32 characters and up) applied.
  */
 const KEYED = /\b(?:sk|pk|api[_-]?key)[-_][A-Za-z0-9_-]{8,}/gi
-const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
+/**
+ * The control characters `\s` does not cover: NUL through BEL, VT and FF, ESC through
+ * unit separator, and DEL. A string that crossed a process may carry a terminal escape,
+ * and a surface that prints it obeys it, so anything that renders text strips this first.
+ */
+export const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 
 /**
  * Caps and redacts `value`. A limit of zero or less means "the default": an

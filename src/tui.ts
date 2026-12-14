@@ -21,14 +21,18 @@ import type { PluginOptions } from "@opencode/plugin"
 import { PLUGIN_ID } from "./config.ts"
 import { LogFile } from "./log.ts"
 import {
+  COST_EVENT_TYPE,
   NOTICE_EVENT_TYPE,
   NOTICE_TITLE,
   NOTICES_RPC,
   isNotice,
+  isSpend,
   runtimePlaceholder,
   type NoticeLevel,
   type PendingOutput,
 } from "./notices.ts"
+import type { RenderContext } from "@opentui/core"
+import { format } from "./model/cost.ts"
 import { Notifier, type ToastOptions } from "./notify.ts"
 import { binarySetting, readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
 import { resolveRuntime, type LocateOptions, type RuntimeResolution, type VersionProbe } from "./runtime/locate.ts"
@@ -168,13 +172,179 @@ export async function startupSurface(
   return stop
 }
 
+/**
+ * What the footer claim reads besides the plugin: the slot tree, the plugin's own rpc and the
+ * bus. Narrower than the host's own types on purpose, so a fake that answers `cost` and hands
+ * back a store is the whole rig a test needs.
+ *
+ * The figure is a plain string. Solid's `JSX.Element` includes `string`, so a claim needs no JSX
+ * and no `solid-js` import — which is what lets this module keep the constraint above: the peer
+ * exists only inside the host.
+ */
+export interface CostHost {
+  /** `ctx.ui.slot`: the footer boundary this claim appends to. */
+  readonly ui: {
+    readonly slot: (claim: {
+      readonly append: "prompt.footer.status"
+      readonly render: (input: { readonly sessionID?: string }) => Renderable | undefined
+    }) => () => void
+  }
+  /** `ctx.client.rpc`: the `cost` method, for a session that moved before this process started. */
+  readonly client: {
+    readonly rpc: (definition: typeof NOTICES_RPC) => {
+      readonly cost: (input: { readonly sessionID: string }) => Promise<{ readonly usd?: number }>
+    }
+  }
+  /** `ctx.data.on`: the live channel. */
+  readonly data: {
+    readonly on: (
+      type: typeof COST_EVENT_TYPE,
+      handler: (event: { readonly data?: unknown }) => void,
+    ) => () => void
+  }
+  /**
+   * `ctx.renderer`: the CLI renderer the host draws with. A slot's element has to be one of its
+   * renderables — a bare string is refused (`rendered bare text; wrap it in <text>`) — so the
+   * footer builds its text node here rather than returning a string.
+   */
+  readonly renderer: RenderContext
+  /** The host's text class, or undefined when its module could not be loaded. */
+  readonly text: TextElement | undefined
+  /**
+   * `ctx.storage.store`: the host's own reactive store. Reading it inside `render` is what makes
+   * the footer follow the figure without owning a signal, because the host re-runs the claim when
+   * what it read changes.
+   */
+  readonly storage: {
+    readonly store: (
+      key: string,
+      options: { readonly initial: Record<string, number> },
+    ) => readonly [Record<string, number>, (mutation: (draft: Record<string, number>) => void) => Promise<void>]
+  }
+}
+
+/** The store key this process keeps the figures under. */
+const COST_STORE = "cost"
+
+/**
+ * The footer's reading of §3.6: what each session spent, shown beside the prompt.
+ *
+ * A session that moved while this process was not listening is asked about once, on its first
+ * render, because a claim renders synchronously and cannot await. The answer is written into the
+ * host's store, which is what re-renders the claim.
+ */
+/**
+ * The sentence the footer shows. Named and exported because it is the one part of the claim that
+ * decides what a user reads, and it is worth testing without a renderer.
+ */
+export function costLabel(usd: number): string {
+  return `Vibe ≈ ${format(usd)}`
+}
+
+/** A slot element: the host's own text renderable, built from its own class. */
+type Renderable = object
+
+/** The host's `TextRenderable`, as the class this build constructs with. */
+export type TextElement = new (context: RenderContext, options: { readonly content: string }) => Renderable
+
+/**
+ * The host's own text class, from the module its renderer was built with.
+ *
+ * A TUI plugin's modules are loaded through the host's Bun plugin, which maps `@opentui/core` to
+ * the instance the host renders with (`createRuntimePlugin`), so this import reaches that class
+ * rather than a second copy. It is resolved before the claim is made, because a claim renders
+ * synchronously and cannot await; a host that cannot answer costs the figure, never the entry.
+ */
+async function loadText(): Promise<TextElement | undefined> {
+  try {
+    const module: { TextRenderable?: TextElement } = await import("@opentui/core")
+    return module.TextRenderable
+  } catch {
+    return undefined
+  }
+}
+
+/** One figure as the element the host draws, or nothing when this host cannot build one. */
+function textFor(content: string, renderer: RenderContext, Text: TextElement | undefined): Renderable | undefined {
+  if (Text === undefined) return undefined
+  try {
+    return new Text(renderer, { content })
+  } catch {
+    // A host whose renderer refuses the options shows no figure rather than a broken claim.
+    return undefined
+  }
+}
+
+export function followCost(host: CostHost): () => void {
+  const [spent, setSpent] = host.storage.store(COST_STORE, { initial: {} })
+  const asked = new Set<string>()
+  const ask = (sessionID: string) => {
+    asked.add(sessionID)
+    void host
+      .client.rpc(NOTICES_RPC)
+      .cost({ sessionID })
+      .then((answer) => {
+        // A figure the server could not name is no figure: nothing is written for a session
+        // whose model has no published price.
+        const usd = answer?.usd
+        if (usd === undefined || !Number.isFinite(usd)) return
+        void setSpent((draft) => {
+          draft[sessionID] = usd
+        })
+      })
+      .catch(() => {
+        // A surface that cannot reach the server shows no figure rather than a wrong one, and
+        // asks again on the next mount.
+        asked.delete(sessionID)
+      })
+  }
+  // The element for the figure on screen, and the figure it was built from: a claim renders on
+  // every store change, and rebuilding an identical text node each time would leak one per render.
+  let shown: { readonly text: string; readonly element: Renderable | undefined } | undefined
+  const elementFor = (text: string) => {
+    if (shown?.text === text) return shown.element
+    const element = textFor(text, host.renderer, host.text)
+    shown = { text, element }
+    return element
+  }
+  const stop = host.ui.slot({
+    append: "prompt.footer.status",
+    render: (input) => {
+      const sessionID = input.sessionID
+      if (sessionID === undefined) return undefined
+      const usd = spent[sessionID]
+      if (usd === undefined && !asked.has(sessionID)) ask(sessionID)
+      if (usd === undefined) return undefined
+      return elementFor(costLabel(usd))
+    },
+  })
+  const detach = host.data.on(COST_EVENT_TYPE, (event) => {
+    const payload = event.data
+    if (!isSpend(payload)) return
+    void setSpent((draft) => {
+      draft[payload.sessionID] = payload.usd
+    })
+  })
+  return () => {
+    detach()
+    stop()
+  }
+}
+
 // Written against `Definition` rather than through `Plugin.define`, which only returns its
 // argument: the package's TUI entry re-exports Solid helpers, and their `solid-js` peer exists
 // only inside the host, so importing it here would make this module demand the host's
 // dependencies.
 const plugin: Plugin.Definition = {
   id: PLUGIN_ID,
-  setup: ({ ui, options, client, data }) => startupSurface({ ui, client, data }, options),
+  setup: ({ ui, options, client, data, storage, renderer }) =>
+    loadText().then((text) => {
+      const cost = followCost({ ui, client, data, storage, renderer, text })
+      return startupSurface({ ui, client, data }, options).then((stop: () => void) => () => {
+        cost()
+        stop()
+      })
+    }),
 }
 
 export default plugin

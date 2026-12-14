@@ -18,8 +18,8 @@ streaming, available usage, cancellation, reliable Windows process cleanup.
 
 Not in v0.2.0 (documented): enforced read-only roles (§4.5); OpenCode native-tool parity for what the bridge does not
 carry — Vibe's own native equivalents, a name MCP cannot publish, and a tool the host starts passing after the Vibe
-session opened (§4.3, §4.6); skills/MCP bridges or imports; configuration sync or management; title/compaction/generate
-served by Vibe (§3.3); provider switching with shared native history (native fork/rewind at a Vibe prompt edge is
+session opened (§4.3, §4.6); skills/MCP bridges or imports; configuration sync or management; compaction/generate served
+by Vibe while titles are bridged (§3.3); provider switching with shared native history (native fork/rewind at a Vibe prompt edge is
 described in §3.4); crash recovery beyond `session/load`; OMO
 host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; client fs/terminal capabilities.
 
@@ -207,7 +207,12 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   `agentCapabilities.promptCapabilities.image`; the model advertises `input: ["text", "image"]` only when it is true, and
   a prompt carries the image blocks of exactly the messages it delivers, beside their rendered text. The text render
   keeps an `[attachment: <media type>]` label either way, so the lineage hash never depends on what the installed runtime
-  supports, and a runtime that advertises nothing keeps the text-only behaviour. The runtime's answer is one for all of
+  supports, and a runtime that advertises nothing keeps the text-only behaviour. A picture whose *type* this runtime never
+  accepts says so in that label — `[attachment: image/tiff, not sent: unsupported type]` — because the transcript would
+  otherwise read as one the model was shown and was not; nothing about the payload joins it, since a size or a count
+  would make the label depend on bytes the saved history no longer holds and a fork or a revert matches the request's
+  render against the history's (§3.4). A document is not a dropped picture and keeps its plain label, and so does a
+  picture of an accepted type whose bytes did not travel. The runtime's answer is one for all of
   its models, so it is never the only one: the catalogue's per-model `capabilities.vision: false` also forbids the
   advertisement, while a catalogue silent about a model leaves the runtime's answer standing, because an absent fact is
   not a refusal. Only what Vibe accepts is forwarded — its four media types, 10 MiB decoded, eight blocks per prompt —
@@ -236,12 +241,49 @@ host tools (e.g. `task_report`) inside Vibe; managed/organisation deployments; c
   lineage key stays the wrapped block and the replay check recomputes the same `followUp` from the same prompt, so the
   unwrapping changes what a prompt appends to that history and never how the messages before it are numbered.
 
-### 3.3 Utility requests
-OpenCode `title`, `compaction` and `generate` requests are not served by Vibe. The `model.request` hook marks
-the request kind in a request header; a non-primary request reaching the provider fails with a clear error naming the
-OpenCode setting to change. The same hook writes the effective agent and the serving plugin generation, which is what a
-cached language model routes by (§3.8). The README configures OpenCode's title and compaction agents to a non-Vibe
-model. Vibe compacts its own session history natively.
+### 3.3 Utility requests, and compaction
+A `title` request is answered by the plugin's provider-scoped `title` hook: it sets `SessionTitle.result`, so OpenCode
+skips the title model call. The fallback is the first line of the message the request carries; Vibe's own title arrives
+later as a `session_info_update`, and the registry caches it. The host is asked to apply it only while the OpenCode
+session still carries a title this plugin wrote — the one the hook answered with, or the last Vibe title the host
+applied — so a user's rename wins. Both are offered because OpenCode publishes a hook's result only after the hook
+returns: a Vibe title adopted while that write is pending is replaced by it, and the next Vibe title has to stay
+adoptable rather than be refused for a title the plugin itself had just written. A title model the user sets is outside
+the hook's scope, so it keeps its own answer.
+
+`generate` requests are not served by Vibe. The `model.request` hook marks the request kind in a request header;
+a request reaching the provider fails with a clear error naming the OpenCode setting to change. The same hook
+writes the effective agent and the serving plugin generation, which is what a cached language model routes by
+(§3.8). A `title` request that still reaches the provider means the bridge did not answer, and the refusal
+names `agents.title.model` as the fallback.
+
+`compaction` is served, by the hook that runs before the model request is built: the provider-scoped `compaction` hook
+sets a result, and the host's `fromHook` path skips the model call entirely
+(`packages/core/src/session/compaction.ts:663`). Vibe's own summary never crosses ACP — `/compact` answers with a
+checkpoint pair whose detail is that summary's length alone
+(`vibe/acp/commands/controller.py:211-240`, `vibe/acp/utils.py:228-262`), and `session/load` replays no summary either —
+so the summary is built from the request the host would have sent: the objective the conversation opened with, then the
+asks it ended on, bounded. A request that already opens with a checkpoint carries that checkpoint's summary forward,
+because a checkpoint replaces the history before it and a second compaction would otherwise forget the first — measured
+live: without it, a fact from before the first compaction was gone from the second summary. It is built in memory and the
+plugin stores none of it; the row OpenCode writes is its own.
+Getting Vibe's own summary instead would need an upstream Vibe change: emit the ACP `compaction_update` summary
+(the ACP RFD) or expose a compact extension that returns it.
+The same hook records what the checkpoint covered, which is what keeps the Vibe session across it (§3.4).
+
+The hook also fires for the background summary `precompute` starts before compaction is due
+(`packages/core/src/session/compaction.ts:347-420`), and the event carries nothing that tells the two apart. There the
+answer is the same one — a summary is returned and no model call happens — and nothing with a side effect may run in
+the hook, which is why the mirror below is driven by the turn.
+
+A host compaction is mirrored into Vibe at the next turn in that session: the plugin sends `/compact`, the one command
+it sends without the user typing it, and Vibe summarizes its own history down to its own tail. That happens once per
+checkpoint, before the turn's prompt, and only while the session is idle and still holds the history the checkpoint
+describes, so Vibe's context and prompt cache survive the host's compaction instead of being rebuilt from the host's
+summary. Only a `/compact` Vibe accepted is that checkpoint's mirror, so one it refused is asked for again on the next
+turn rather than leaving the session uncompacted for as long as the host shows that checkpoint. The direction back does
+not exist: Vibe compacts inside a prompt and OpenCode's runner compacts between steps, no plugin surface starts a host
+compaction from inside a turn, and one that did would compact the history the running request is delivering (§6).
 
 ### 3.4 History lineage (native branch first, then the seed)
 If an OpenCode request does not extend the delivered user messages (edit, revert, fork, provider switch, host
@@ -302,6 +344,22 @@ the delivered count breaks the boundary the same way, and the seed above runs in
 (`model.providerID === "vibe-agent"`) are already in its session and are skipped, so a Vibe-only conversation neither
 catches up nor re-seeds. An answer with nothing to read — a reasoning part alone — is not history to deliver, and
 counting it would re-seed the session on every turn over a turn Vibe could never take.
+
+A host compaction is the one boundary the plugin places from memory rather than from the journal (§3.3). A compaction
+request's own user messages are lined up against the delivered lineage by the rule above: when they extend it,
+everything delivered is provably behind the checkpoint, so the messages after them are the only ones the host still
+shows beside it. What the checkpoint swallowed — the ask whose turn had not run when automatic compaction fired — is
+delivered ahead of those, so the session Vibe already has answers the message the host no longer shows. A checkpoint
+whose messages do not extend the delivered lineage, and one that leaves nothing to deliver, are the seed above: the
+seeded prompt carries the checkpoint as text, and nothing is guessed. The second shape is the ordinary auto compaction
+of a short conversation: the checkpoint is taken before the new ask enters the history and keeps that ask inside its own
+text, so the seed still carries it and the turn still answers it — at the price of a fresh Vibe session for that turn.
+
+That line is held in memory only: the delivered count and hash the row already keeps, and the swallowed messages
+themselves until the turn that delivers them. A plugin restart between a compaction and its turn restarts the session
+rather than resuming a checkpoint this process cannot place. A checkpoint also ends the journal mapping — the host
+stops showing the messages it replaced, so no position in Vibe's journal names a boundary the host can still cut at,
+and a fork or a revert on that session seeds (§3.1).
 
 Nothing is truncated: the delta is the smallest prompt that carries what Vibe missed, and a stretch longer than the
 runtime takes is refused as any other prompt is — the record stays where it was and the next request sends the same
@@ -388,6 +446,14 @@ Output does not repeat from call to call, so this is also its consumption. A tur
 from what its reply reported — Vibe measures that reply from the same cumulative counters — and that number is added to
 the baseline, so the snapshot arriving next finds it accounted for rather than charging it again.
 
+What OpenCode's `Default` variant selects is the model's own settings unless the operator's file says otherwise
+(§3.12): `thinking` names one level for every model, `thinkingByModel` overrides it per id, and `null` either way
+publishes none — the model then carries no `thinking` setting, `input.thinking` stays absent, and the level Vibe already
+holds is the one the turn runs on. A named level is published only when the model advertises it, because Vibe refuses a
+level its selector does not hold: a level it does not advertise, and a per-model entry naming a model this catalogue does
+not carry, are each reported once and the model keeps its own strongest level. An explicitly selected variant is merged
+over these settings by the host, so it still wins.
+
 `inputTokens` is context occupancy, not consumption. OpenCode shows occupancy from one assistant message's token sum and
 compacts on that same anchor (`packages/tui/src/util/session.ts:46-60`,
 `packages/core/src/session/compaction.ts:1178-1202`), so its own Claude Agent provider reports the final API call's input
@@ -395,13 +461,67 @@ there and sums only the output (`packages/core/src/plugin/provider/claude-agent/
 plugin reports the final *internal* call's prompt and cache read the same way: the delta between the two `usage_update`
 snapshots that bracket that call, accepted only when it reproduces `usage_update.used`, which is Vibe's own measurement
 of its newest call (`vibe/app_server/_unified_harness_backend_adapter.py:19252-19261`, whose docstring says the
-cumulative counters "climb past the window on their own"). When that check fails, when no measurement was reported, or
-when a counter reset, the prompt stays unknown rather than being guessed.
+cumulative counters "climb past the window on their own"). When that check fails, the prompt is a **lower bound**
+instead: `used` less this turn's own output, which the real prompt is never smaller than, because a turn's accumulated
+output is at least its newest call's. Cache reads are part of a prompt, so the read a bracket shows is capped at that
+bound. When no measurement was reported, when a counter reset, or when the turn's own output is unknown — `used` is
+then a prompt *and* an output, so stating it as the prompt would overstate the context — the prompt stays unknown
+rather than being guessed, and only output travels.
+
+A cache read that no counter reports is a known zero, not an unknown: Vibe omits `cachedReadTokens` when it is zero, so
+the non-cached part of such a prompt is the whole prompt. Reading the omission as "unknown" left OpenCode's meter with
+no input to show at all, because its `tokens.input` is the non-cached part alone
+(`packages/core/src/session/usage.ts:11-20`).
 
 `usage_update` is sent fire-and-forget (`vibe/acp/agent.py:1947`), so the last snapshot of a turn can arrive after the
 reply it belongs to. It is still the session's newest counters: it moves the baseline the next turn starts from. A turn
 whose stream ends at a bridged host call reports what it has used so far, and the continuation reports only the
 remainder (§4.6).
+
+What a session spent is measured beside those counters, because the host cannot take it. OpenCode
+prices a turn from its model's `cost` list, and this plugin publishes none: the only input an AI SDK
+provider can price is the final internal call's prompt, while one Vibe turn makes many calls, so a
+published rate states a figure several times too low, and inflating the counters to make it add up
+would corrupt the meter above. The figure is therefore kept here, in the session row, as
+`cost: { usd, reading }` — the dollars accumulated so far and the cumulative reading that produced
+them. The reading is stored with the total because the two are different numbers: after a restart
+the reopened session reports its meter again, and turning that into a delta needs the reading this
+plugin last saw, not what it has charged.
+
+Two readings are added up, in this order of authority. `usage_update.cost` is the session's
+cumulative charge in USD, priced by Vibe itself at the active model's rates
+(`vibe/acp/agent.py:1916-1924`), and it wins outright: it is what the account was billed. A runtime
+that reports none is reconstructed from Vibe's cumulative counters at models.dev's Mistral API price,
+read from the host's own `mistral` provider in the provider transform — a close reading and not the
+same statement, since it prices every call at today's rate and a session that switched model
+mid-way is charged the new rate for calls the old one made. Both are cumulative, so both become a
+total the same way: a reading at or above the last adds the difference, and a reading below it is a
+meter that restarted, whose whole value is what ran since — a turn is never a negative charge. Every
+update counts, including the last snapshot of a turn, which Vibe sends fire-and-forget and can land
+after the answer. A model whose id ends in `-vibe-free` reports the zero it costs; a model with no
+published price reports nothing, because an invented rate is worse than an absent figure.
+
+The TUI shows it in the prompt footer, and does so without a build step. A slot claim's element is
+`JSX.Element` (`@opencode/plugin/dist/tui/context.d.ts`, `SlotMap`), but a string is not one: the
+host refuses it with `rendered bare text; wrap it in <text>`. What the claim returns is the host's
+own text renderable instead, built from `@opentui/core`'s `TextRenderable` — and a TUI plugin's
+modules are loaded through the host's Bun plugin, which maps `@opentui/core` and `solid-js` to the
+instance the host renders with (`createRuntimePlugin`), so that import reaches the host's class
+rather than a second copy. This package declares the shape it uses in `src/opentui.d.ts` and
+carries no rendering dependency, which keeps §3.10's no-build-step rule.
+
+The figure reaches the surface on the plugin's own channel, beside the notices. A claim's `render`
+is synchronous, so it cannot ask the server; it reads the host's `ctx.storage.store`, which is the
+host's own reactive store, and the host re-runs the claim when what it read changes — no signal of
+this plugin's own, and no `solid-js` import. `cost` events update that store as each turn settles,
+and a session that moved while the TUI was not listening is asked about once, through the `cost`
+method on the same rpc, on its first render. Absent stays absent: a session whose model has no
+published price shows nothing, while a `-vibe-free` session shows the `$0.00` it cost.
+
+The desktop app's `session.header` slot and `ComposerPill` take a plain data descriptor
+(`gui/registries.d.ts`: `{ label, icon, rows }`), so a pill needs no JSX either — but its bundle is
+prebuilt CommonJS evaluated as text, and this build registers none. That surface is documented as
+missing rather than implied.
 
 Consequences, stated rather than worked around: `cacheWrite` is never reported (Vibe publishes no cache-write counter);
 `usage_update.size` is Vibe's compaction budget and is not reported as the context window; and accumulated input and
@@ -415,8 +535,13 @@ Each model's context window is read from Vibe's own catalogue, `<vibe home>/mode
 (`max_context_length`), because ACP publishes none and `usage_update.size` is the compaction budget (§3.6). An exact id
 wins; a unique alias is accepted; an id claimed by several entries with different windows counts as unknown. Every
 failure — no file, unreadable, malformed, unusable size — leaves OpenCode's own default rather than a guess, and nothing
-is inferred. Output metadata is OpenCode's default 32 000 because Vibe publishes no cap; no officially verified Vibe output limit
-exists, so the figure is metadata for the host, never a capability claim. Advertised thinking levels are exactly the
+is inferred. Vibe publishes no output cap, so that figure comes from OpenCode's own models.dev catalogue: the provider
+transform reads the `mistral` record the models.dev plugin has already loaded and publishes its `limit.output`, matched
+first by the model's exact id and then through the aliases Vibe's catalogue lists for it, on the same claim rules and
+with the same refusal to guess. A model models.dev does not publish, a cap that is not a positive integer and aliases
+that disagree all leave OpenCode's default 32 000 standing, which is metadata for the host and never a capability claim
+(`zai-glm-5-3-flash-vibe-free` takes the 131 072 its metered alias states). No cost is published beside it: a rate read
+there prices a turn from one internal call while a Vibe turn makes many (§3.6). Advertised thinking levels are exactly the
 ones Vibe reports, with `Default` meaning no variant. A model's levels are read from its own catalogue entry: in Vibe
 3.2.0 the `model` option's values each carry `_meta.thinking_levels`, so a client can show a model's levels before
 switching to it (`vibe/acp/utils.py:190-208`). A discovery therefore writes the model option once, to load the remote
@@ -653,9 +778,12 @@ ignored", because not one entry was judged — since a permission problem must n
 
 Two settings are read from this file alone: `containment` (§3.5), which relaxes how a Windows child is owned, and
 `allowPayg` (§5), the billing switch. A cloned project's `opencode.json` can carry plugin options, so a value that gives
-up kill-on-close, or one that spends money, must not be reachable from a repository. The same key in OpenCode's plugin
-options is ignored, with one warning naming the file to use. Every other option still works from either place, and the
-file wins — it is also what the TUI entrypoint reads, which is what keeps the two parts judging one runtime (§3.10).
+up kill-on-close, or one that spends money, must not be reachable from a repository. `thinking` and `thinkingByModel`
+(§3.2) are here for a smaller reason: the level a project picked would silently overrule the user's own in every session
+opened inside it, and the level is a preference about how an answer is produced rather than about the project. All four
+earn the same refusal from the plugin options, with one warning naming the file to use. Every other option still works
+from either place, and the file wins — it is also what the TUI entrypoint reads, which is what keeps the two parts
+judging one runtime (§3.10).
 
 `idleTimeout` is in that second group: minutes a session may have nothing to do before its child is retired (§3.1),
 `0` or `false` for never, and five when it is written nowhere. It is a memory setting, not one that gives up containment
@@ -665,8 +793,10 @@ and nothing else.
 The schema is closed and the values are decoded, not probed: `binary` and `bridgeBinary` are non-empty strings, `args` an
 array of non-empty strings, `prestart` a boolean, `containment` `"job"` or `"taskkill"`, `hostTools` `null` or an array
 of host tool names (the same `decideHostTools` activation runs decides it, so a tool Vibe already has is refused here
-too), `allowPayg` a boolean, and `idleTimeout` a non-negative number of minutes or `false`, where `0` and `false` are the
-off switch (§3.1). A key this build does not know, or a value that does not fit its key, is *ignored* and reported in one
+too), `allowPayg` a boolean, `idleTimeout` a non-negative number of minutes or `false`, where `0` and `false` are the off
+switch (§3.1), `thinking` a non-empty level name or `null`, and `thinkingByModel` an object of model ids to a level name
+or `null` (§3.2), refused whole when any entry in it does not fit so that a map half applied never sets a level nobody
+asked for. A key this build does not know, or a value that does not fit its key, is *ignored* and reported in one
 warning that names the file and lists every entry it left out; the rest of the file still applies, and nothing throws.
 The same value in the plugin options is decoded the same way and earns the same kind of warning when it does not fit.
 
@@ -957,8 +1087,10 @@ defaults; the user's Vibe skills, MCP servers and hooks apply to every Vibe-back
 native fork/rewind at a Vibe prompt edge and otherwise catches up or restarts the Vibe session (§3.4), and an edit of
 an assistant answer in place is not replayed at all — the user sequence is unchanged, so nothing tells the plugin that
 Vibe's copy of that answer is stale; a delta is never truncated, so history too long for the runtime is refused on
-every request rather than shortened (§3.4); a forced cancel restarts the child (§3.5); title/compaction need a non-Vibe
-model (§3.3); local non-managed deployments only. The context window is catalogue-derived, not protocol-derived (§3.7),
+every request rather than shortened (§3.4); a forced cancel restarts the child (§3.5); a Vibe compaction is not
+mirrored into OpenCode's history (§3.3), so a long conversation holds two summaries; a fork or a revert after a host
+compaction seeds rather than cutting the journal (§3.4); local non-managed deployments only. The context window is
+catalogue-derived, not protocol-derived (§3.7),
 so a model Vibe does not list keeps OpenCode's 200 000 default.
 
 A project-level `session.compaction.buffer` did not take effect in either of two live workspaces while manual compaction

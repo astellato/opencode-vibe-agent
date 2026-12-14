@@ -80,7 +80,7 @@ export const EMPTY_USAGE: LanguageModelV3Usage = {
  * runtime sends. Named once, so the readers of one wire shape state the same type and an update
  * is never re-described at each call site.
  */
-type Update = Record<string, unknown>
+export type Update = Record<string, unknown>
 
 /** The counters Vibe reports, cumulative per session when unmodified. */
 export interface Counts {
@@ -247,6 +247,32 @@ function forward(cumulative: number | undefined, previous: number | undefined): 
 }
 
 /**
+ * The final call's prompt when the bracket cannot prove the split (§3.6).
+ *
+ * `used` is Vibe's own measurement of its newest call: that call's input plus its output. The
+ * turn's accumulated output is at least that call's, so subtracting it leaves a **lower bound**
+ * on the prompt rather than an exact figure — the meter then shows a context that is never
+ * larger than the real one. Cache reads are part of a prompt, so the reading can be no larger
+ * than the prompt itself; a bracket that shows more measured an older call, and the prompt
+ * clause bounds it. A turn whose output is unknown has nothing to subtract, and `used` is then
+ * that call's prompt *and* its output: reporting it as the prompt would overstate the context,
+ * so the prompt stays unknown and only the output travels.
+ */
+function lowerBound(
+  cumulative: Counts,
+  previous: Counts | undefined,
+  context: number | undefined,
+  output: number | undefined,
+): Counts {
+  if (context === undefined || output === undefined) return {}
+  const prompt = Math.max(0, context - output)
+  // Every call this turn made has already run, so a read the bracket cannot show is one
+  // this turn did not add: reporting nothing for it is what the counter says.
+  const read = previous === undefined ? 0 : Math.min(forward(cumulative.cached, previous.cached) ?? 0, prompt)
+  return { input: prompt, ...(read > 0 ? { cached: read } : {}) }
+}
+
+/**
  * The final inference call's prompt, from the two snapshots that bracket it.
  *
  * Vibe does not promise one `usage_update` per model call, so a delta between
@@ -269,16 +295,17 @@ function finalCall(
 
 /** The AI SDK's shape for one set of counters. */
 function usageOf(counts: Counts): LanguageModelV3Usage {
+  // An absent cache-read counter is a known nothing: Vibe omits `cachedReadTokens` when it is
+  // zero, so reading the omission as "unknown" leaves OpenCode's meter with no input to show
+  // at all — its `tokens.input` is the non-cached part, and a session that never hit the
+  // cache reported an occupancy of zero for every turn. A `cached` above `input` would
+  // contradict a counter Vibe itself refuses to produce, so there the split stays unknown
+  // instead of being clamped to a zero nobody reported.
+  const read = counts.cached ?? 0
   return {
     inputTokens: {
       total: counts.input,
-      // A cache read is part of the prompt. A `cached` above `input` would
-      // contradict a counter Vibe itself refuses to produce, so the split stays
-      // unknown instead of being clamped to a zero nobody reported.
-      noCache:
-        counts.input === undefined || counts.cached === undefined || counts.cached > counts.input
-          ? undefined
-          : counts.input - counts.cached,
+      noCache: counts.input === undefined || read > counts.input ? undefined : counts.input - read,
       cacheRead: counts.cached,
       cacheWrite: undefined,
     },
@@ -352,13 +379,17 @@ export function lastCallUsage(
   baseline: Counts | undefined,
 ): LanguageModelV3Usage | undefined {
   if (cumulative === undefined) return undefined
+  // Output does not repeat from call to call, so the turn's growth is its own.
+  const output = cumulative.output === undefined ? undefined : delta(cumulative.output, baseline?.output)
   const final = previous === undefined ? undefined : finalCall(cumulative, previous, context)
   const counts: Counts = {
+    // The exact bracket when there is one, and a lower bound from Vibe's own measurement of
+    // the newest call when there is not: a bracket that does not reproduce `used` measured
+    // something other than one call, so the counters alone cannot say what its prompt was.
     ...(final === undefined
-      ? {}
+      ? lowerBound(cumulative, previous, context, output)
       : { input: final.prompt, ...(final.cached === undefined ? {} : { cached: final.cached }) }),
-    // Output does not repeat from call to call, so the turn's growth is its own.
-    ...(cumulative.output === undefined ? {} : { output: delta(cumulative.output, baseline?.output) }),
+    ...(output === undefined ? {} : { output }),
   }
   if (counts.input === undefined && counts.output === undefined) return undefined
   return usageOf(counts)

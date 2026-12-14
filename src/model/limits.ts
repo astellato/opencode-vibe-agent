@@ -1,5 +1,6 @@
 // The models' context windows and their own image capability, from Vibe's own
-// catalogue (ARCHITECTURE §3.7, §3.2).
+// catalogue (ARCHITECTURE §3.7, §3.2), and the output caps OpenCode's own catalogue
+// states for the same models (§3.7).
 //
 // The capability matters because ACP does not answer it per model: `initialize`
 // advertises one `promptCapabilities` for the whole runtime, so a runtime that takes
@@ -38,6 +39,12 @@ export interface Limits {
    * only per-model source there is (ARCHITECTURE §3.2).
    */
   vision(modelID: string): boolean | undefined
+  /**
+   * The other ids Vibe's catalogue lists for this model, or none. A model is published
+   * under an id it calls its own and, often, under older ones; another catalogue keyed
+   * by those names reaches this model only through them (ARCHITECTURE §3.7).
+   */
+  aliases(modelID: string): readonly string[]
 }
 
 export interface LimitsInput {
@@ -48,7 +55,7 @@ export interface LimitsInput {
   readonly read?: (path: string) => string
 }
 
-const NOTHING: Limits = { context: () => undefined, vision: () => undefined }
+const NOTHING: Limits = { context: () => undefined, vision: () => undefined, aliases: () => [] }
 
 /**
  * Reads the catalogue once. Every failure — no file, unreadable file, no
@@ -86,20 +93,26 @@ export function parseLimits(text: string): Limits {
   const byAlias = new Map<string, number | null>()
   const visionByID = new Map<string, boolean | null>()
   const visionByAlias = new Map<string, boolean | null>()
+  const knownAliases = new Map<string, readonly string[]>()
   for (const entry of entries) {
     const id = identifier(entry["id"])
     if (id === undefined) continue
+    const names = aliases(entry["aliases"])
+    // Which names an entry publishes itself under is not a fact two entries can disagree
+    // about, so the lists are unioned rather than claimed. What those names are worth is a
+    // fact, and the readers below claim it.
+    if (names.length > 0) knownAliases.set(id, [...new Set([...(knownAliases.get(id) ?? []), ...names])])
     // The two facts are independent: an entry can publish one and not the other, and
     // a missing one must not discard the one that is present.
     const window = tokens(entry["max_context_length"])
     if (window !== undefined) {
       claim(byID, id, window)
-      for (const alias of aliases(entry["aliases"])) claim(byAlias, alias, window)
+      for (const alias of names) claim(byAlias, alias, window)
     }
     const vision = flag(entry["capabilities"])
     if (vision !== undefined) {
       claim(visionByID, id, vision)
-      for (const alias of aliases(entry["aliases"])) claim(visionByAlias, alias, vision)
+      for (const alias of names) claim(visionByAlias, alias, vision)
     }
   }
   return {
@@ -113,6 +126,55 @@ export function parseLimits(text: string): Limits {
       if (exact !== undefined) return exact ?? undefined
       return visionByAlias.get(modelID) ?? undefined
     },
+    aliases: (modelID) => knownAliases.get(modelID) ?? [],
+  }
+}
+
+/** What one entry of OpenCode's own models.dev catalogue states, as this plugin reads it. */
+export interface PublishedModel {
+  readonly limit: { readonly output: number }
+}
+
+/**
+ * The output caps OpenCode's own `mistral` provider publishes, keyed by the id Vibe uses
+ * (ARCHITECTURE §3.7).
+ *
+ * Neither ACP nor Vibe's catalogue states an output cap, so the only figure OpenCode can be
+ * given for a Vibe model is the one its own models.dev catalogue states for the same model.
+ * An exact id wins; a model that catalogue names only through one of Vibe's aliases takes
+ * the alias's figure, provided every published alias agrees — `zai-glm-5-3-flash-vibe-free`
+ * is the case this exists for, and its free row states no cap of its own. Anything else
+ * answers nothing: no row, a cap that is not a positive integer, an id claimed twice with
+ * different caps, aliases that disagree. OpenCode's own default then stands, which is a
+ * value the host chose rather than this plugin's guess.
+ *
+ * `published` is the `mistral` provider record the models.dev plugin has already loaded, so
+ * an absent or empty map is the ordinary "that provider is not installed here" and not a
+ * failure.
+ */
+export function outputLimits(
+  published: ReadonlyMap<string, PublishedModel> | undefined,
+  aliases: Pick<Limits, "aliases">,
+): (modelID: string) => number | undefined {
+  if (published === undefined || published.size === 0) return () => undefined
+  const byID = new Map<string, number | null>()
+  for (const [id, model] of published) {
+    const cap = tokens(model?.limit?.output)
+    if (cap !== undefined) claim(byID, id, cap)
+  }
+  return (modelID) => {
+    const exact = byID.get(modelID)
+    // An exact id that two rows disagree about is unknown, and it never falls through to
+    // an alias that would answer with a figure another row guessed.
+    if (exact !== undefined) return exact ?? undefined
+    // One claim per model, so two published aliases that disagree leave it unknown instead
+    // of letting the order Vibe lists them in decide.
+    const claimed = new Map<string, number | null>()
+    for (const name of aliases.aliases(modelID)) {
+      const cap = byID.get(name)
+      if (cap !== undefined && cap !== null) claim(claimed, modelID, cap)
+    }
+    return claimed.get(modelID) ?? undefined
   }
 }
 

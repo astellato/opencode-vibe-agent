@@ -1,4 +1,4 @@
-// What the harness owes the file that uses it (CONTRIBUTING "Verification").
+// What the harness owes the file that uses it (CONTRIBUTING "Tests and the fake runtime").
 //
 // Every case drives a real contained child, and `running()` counts the process registry the
 // whole run shares. A case that throws before its own `h.dispose()` — the failure mode of

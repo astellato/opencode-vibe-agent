@@ -57,8 +57,8 @@ export class VibeLanguageModel implements LanguageModelV3 {
   async doGenerate(_options: LanguageModelV3CallOptions): Promise<never> {
     throw new Error(
       "vibe-agent: this provider streams only, so a non-streaming request is refused. Vibe keeps its own " +
-        `title and compaction, and OpenCode runs both on a model of its own: point ${UTILITY_SETTING.title} and ` +
-        `${UTILITY_SETTING.compaction} in your OpenCode configuration. Nothing was sent to Vibe.`,
+        "title, and OpenCode's compaction is answered by this plugin's own hook rather than by a model: point " +
+        `${UTILITY_SETTING.title} in your OpenCode configuration. Nothing was sent to Vibe.`,
     )
   }
 

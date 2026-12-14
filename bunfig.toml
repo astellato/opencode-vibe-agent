@@ -1,5 +1,5 @@
-# Tests run inside one self-cleaning temp root (CONTRIBUTING "Verification"): the
-# preload creates `<os temp>/opencode-vibe-agent-tests/<pid>-<random>`, points every temp
+# Tests run inside one self-cleaning temp root (CONTRIBUTING "Tests and the fake runtime"): the
+# preload creates `<os temp>/ova-tests/<pid>-<random>`, points every temp
 # variable at it before any test module loads, and a detached janitor removes it when the
 # run ends. A root a killed run left behind is swept at the start of the next run.
 #

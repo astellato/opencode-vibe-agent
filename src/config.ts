@@ -76,16 +76,18 @@ export function parseKind(value: string | undefined): SessionKind | undefined {
 }
 
 /**
- * The OpenCode setting a non-primary request has to change (ARCHITECTURE §3.3). Vibe
- * keeps its own title and compaction, and a secondary Vibe session is still an
- * agent session, so neither is served here. The keys are OpenCode V2's own agent
- * selections (`packages/schema/src/config/agent.ts:12`): the legacy `small_model`
- * is migrated to `agents.title.model` only (`core/src/config/normalize.ts:137-146`),
- * and a compaction summary runs on the `compaction` agent's model
- * (`core/src/session/compaction.ts:283-292`).
+ * The OpenCode setting a non-primary request has to change (ARCHITECTURE §3.3).
+ * Titles are normally answered by the plugin's provider-scoped title hook; a title
+ * request that still reaches the provider names the fallback. Compaction is answered
+ * by the plugin's own `compaction` hook and never reaches a model at all, and a
+ * secondary Vibe session is still an agent session. The keys are OpenCode V2's own
+ * agent selections (`packages/schema/src/config/agent.ts:12`): the legacy
+ * `small_model` is migrated to `agents.title.model` only
+ * (`core/src/config/normalize.ts:137-146`), and a compaction summary runs on the
+ * `compaction` agent's model (`core/src/session/compaction.ts:283-292`).
  */
 export const UTILITY_SETTING: Readonly<Record<Exclude<SessionKind, "primary">, string>> = {
-  title: "`agents.title.model` to a non-Vibe model",
+  title: "`agents.title.model` to a non-Vibe model (the fallback when the title bridge does not answer)",
   compaction: "`agents.compaction.model` to a non-Vibe model",
   generate: "the model of the caller",
 }
@@ -131,6 +133,14 @@ export function commandText(name: string, args: string): string {
   const trimmed = args.trim()
   return trimmed.length === 0 ? `/${name}` : `/${name} ${trimmed}`
 }
+
+/**
+ * The prompt that compacts Vibe's own session: the one command this plugin sends without the
+ * user typing it, so OpenCode's compaction reaches the session it mirrors (ARCHITECTURE §3.3).
+ * `followUp` never produces it — a lone `/compact` message stays chat text — because OpenCode
+ * runs its own compaction and a second command would compact twice.
+ */
+export const COMPACT_COMMAND = "/compact"
 
 /** Storage keys. `PluginHost.storage` namespaces them per plugin. */
 export const STORAGE_CATALOG = "models"

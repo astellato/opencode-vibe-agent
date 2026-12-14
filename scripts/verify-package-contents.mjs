@@ -45,6 +45,7 @@ const rootFiles = [
   "package/CONTRIBUTING.md",
   "package/CHANGELOG.md",
   "package/docs/ARCHITECTURE.md",
+  "package/docs/DEVELOPMENT.md",
 ];
 const expected = new Set([...rootFiles, ...(await runtimeFiles()), ...(await skillFiles())]);
 
@@ -61,7 +62,7 @@ if (unexpected.length > 0) failures.push(`unexpected in the tarball: ${unexpecte
 // someone later widens `files`.
 const forbidden = [
   { label: "tests", test: (entry) => entry.startsWith("package/test/") },
-  { label: "internal docs", test: (entry) => entry.startsWith("package/docs/") && entry !== "package/docs/ARCHITECTURE.md" },
+  { label: "internal docs", test: (entry) => entry.startsWith("package/docs/") && !["package/docs/ARCHITECTURE.md", "package/docs/DEVELOPMENT.md"].includes(entry) },
   { label: "proof-of-concept scripts", test: (entry) => entry.startsWith("package/poc/") },
   { label: "release scripts", test: (entry) => entry.startsWith("package/scripts/") },
   { label: "workflows", test: (entry) => entry.startsWith("package/.github/") },

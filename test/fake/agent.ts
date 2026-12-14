@@ -18,6 +18,8 @@
 //     "accountByModel": { "m1": { ... } },  // _account/read answer for the *current* model
 //     "failIdentity": true,           // _identity/read answers an error
 //     "failAccount": true,            // _account/read answers an error
+//     "failCommand": { "command": "/compact", "message": "…" },
+//                                     // refuse that command line before its handler runs
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
 //     "onStdinEof": "exit" | "hang",  // what the process does when stdin closes; a
 //                                     // `"hang"` child only ends by being killed, which
@@ -72,6 +74,7 @@
 //
 // Step shape:
 //   { "text": "..." } | { "thought": "..." }
+//   { "title": "..." }              // a Vibe `session_info_update` title report
 //   { "accept": "...", "messageId": "u1" }  // the user's own message, as Vibe
 //                                     journals it when it accepts a prompt and
 //                                     replays it on `session/load`
@@ -81,7 +84,10 @@
 //   { "plan": [ { "content": "…", "status": "in_progress", "priority": "high" } ] }
 //                                  // one `plan` notification: Vibe's todo list
 //   { "profile": { "model": "m2", "mode": "auto-approve" } }  // unsolicited switch
-//   { "usage": { "promptTokens": 10, "completionTokens": 2 } }
+//   { "usage": { "promptTokens": 10, "completionTokens": 2,
+//                "cost": { "amount": 0.25, "currency": "USD" } } }
+//                                  // the cumulative counters, and the charge ACP carries
+//                                  // beside them rather than in `_meta`
 //   { "retrying": { "category": "rate_limit", "detail": "slow down" } }
 //                                  // Vibe's `_session/retrying` extension notice; its
 //                                  // `sessionId` defaults to the session being prompted
@@ -270,6 +276,8 @@ function mcpPick(server: string | undefined): McpChild | undefined {
 interface Step {
   readonly text?: string
   readonly thought?: string
+  /** A title Vibe reports through `session_info_update`. */
+  readonly title?: string
   /** Vibe's copy of the user's message: what it accepted, and what it replays. */
   readonly accept?: string
   /** The journal entry an `accept` step belongs to, shared by its chunks. */
@@ -389,6 +397,12 @@ interface Script {
   readonly accountByRead?: ReadonlyArray<NonNullable<Script["account"]>>
   readonly failIdentity?: boolean
   readonly failAccount?: boolean
+  /**
+   * Refuse one command line, every time, before the runtime's handler runs — as a session whose
+   * own state refuses it does. A client that treats a refused command as done is then tellable
+   * from one that tries it again on its next turn.
+   */
+  readonly failCommand?: { readonly command: string; readonly message: string }
   /**
    * Hold the `_identity/read` answer until `_account/read` has been received, so a test can
    * tell a client that issues §5's two reads together from one that asks them in turn: the
@@ -594,7 +608,7 @@ function nextSessionId(): string {
  * prompt only when the prompt opens with one, and the user message it was sent never
  * enters the session's history: the handler answers from its own state.
  */
-const COMMANDS: ReadonlySet<string> = new Set(["usage", "mcp", "reload", "log"])
+const COMMANDS: ReadonlySet<string> = new Set(["usage", "mcp", "reload", "log", "compact"])
 
 /**
  * The command line a prompt is, when it is exactly one: the name, an optional argument,
@@ -724,14 +738,19 @@ function emitTeardown(sessionId: string): void {
   log({ ev: "stale-teardown", updates: teardown.length })
 }
 
-/** One `usage_update`: `used` is the measured call, the rest is the cumulative `_meta`. */
+/**
+ * One `usage_update`. Every counter travels in `_meta`, which is where Vibe's extensions ride;
+ * `cost` does not, because ACP gives the notification that field of its own
+ * (`acp/schema.py:1587-1591`) and it is the charge Vibe priced itself rather than a count.
+ */
 function emitUsage(usage: Record<string, unknown>, sessionId: string): void {
-  const { used, ...meta } = usage
+  const { used, cost, ...meta } = usage
   update(
     {
       sessionUpdate: "usage_update",
       used: typeof used === "number" ? used : 0,
       size: 200_000,
+      ...(cost === undefined ? undefined : { cost }),
       _meta: meta,
     },
     sessionId,
@@ -913,6 +932,10 @@ async function runSteps(steps: ReadonlyArray<Step>, sessionId: string, promptId:
     }
     if (step.thought !== undefined) {
       update({ sessionUpdate: "agent_thought_chunk", content: { type: "text", text: step.thought } }, sessionId)
+      continue
+    }
+    if (step.title !== undefined) {
+      update({ sessionUpdate: "session_info_update", title: step.title }, sessionId)
       continue
     }
     if (step.accept !== undefined) {
@@ -1454,7 +1477,51 @@ async function handle(line: string): Promise<void> {
         // The runtime's command handler answers from its own state: no model call, no
         // scripted turn, and nothing counted against the session's counters.
         log({ ev: "command", sessionId, command })
-        update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${command}: ok` } }, sessionId)
+        // A command the runtime refuses before its handler runs, as a session whose own state
+        // refuses one does. Refused every time, so the fixture's answer never depends on which
+        // process the client's next attempt reaches.
+        if (script.failCommand !== undefined && script.failCommand.command === command) {
+          promptServing = false
+          turnActive = false
+          send({ id, error: { code: -32603, message: script.failCommand.message } })
+          return
+        }
+        if (command === "/compact") {
+          // What `/compact` sends around the summary it does not disclose: one checkpoint
+          // pair, whose detail is the summary's length alone
+          // (`vibe/acp/utils.py:228-268`).
+          const call = `compact-${counter("compact")}`
+          update(
+            {
+              sessionUpdate: "tool_call",
+              toolCallId: call,
+              title: "Compacting conversation history...",
+              kind: "other",
+              status: "in_progress",
+            },
+            sessionId,
+          )
+          update(
+            {
+              sessionUpdate: "tool_call_update",
+              toolCallId: call,
+              title: "Compacted conversation history",
+              status: "completed",
+              content: [
+                {
+                  type: "content",
+                  content: { type: "text", text: "Conversation context compacted" },
+                },
+              ],
+            },
+            sessionId,
+          )
+        } else {
+          update(
+            { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${command}: ok` } },
+            sessionId,
+          )
+        }
         promptServing = false
         turnActive = false
         send({ id, result: { stopReason: "end_turn" } })

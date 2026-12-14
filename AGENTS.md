@@ -46,7 +46,7 @@ Vibe is installed and authenticated separately, and the plugin never downloads i
 uv tool install mistral-vibe     # or: uv tool upgrade mistral-vibe
 ```
 
-The 0.4.1 line requires `vibe-acp` 3.2.0 or newer. It resolves the binary from the plugin's `binary` option,
+The 0.4.2 line requires `vibe-acp` 3.2.0 or newer. It resolves the binary from the plugin's `binary` option,
 `VIBE_ACP_PATH`, the absolute entries of `PATH`, or the `uv` tool directory, instead of T3 Code's managed copy.
 
 The test suite needs none of that: no Vibe, no account, no network, no model call.
@@ -70,7 +70,7 @@ dynamic dispatch that grep cannot follow. Fall back to `rg` and file reads when 
 | Command | What it proves |
 | --- | --- |
 | `bun run typecheck` | `tsc --noEmit` is clean |
-| `bun test` | the suite passes against `test/fake` |
+| `bun run test` | the suite passes against `test/fake` |
 | `bun run lint` | Oxlint and the vendored anti-slop rules accept the change |
 | `bun run dup` | no clone outside `.jscpd-baseline.json` |
 | `bun run check` | the full gate: `lint`, then `dup`, then `verify` |

@@ -47,6 +47,8 @@ const SETTINGS_KEYS: ReadonlySet<string> = new Set([
   "bridgeBinary",
   "allowPayg",
   "idleTimeout",
+  "thinking",
+  "thinkingByModel",
 ])
 
 /**
@@ -64,6 +66,13 @@ interface Draft {
   allowPayg?: boolean
   /** Minutes a child may sit idle before it is retired; `0` or `false` is never (§3.1). */
   idleTimeout?: number | false
+  /**
+   * The reasoning level OpenCode's `Default` variant selects for every model, or `null` for
+   * Vibe's own current level (ARCHITECTURE §3.2).
+   */
+  thinking?: string | null
+  /** Per-model overrides of `thinking`, keyed by the model id Vibe publishes. */
+  thinkingByModel?: Readonly<Record<string, string | null>>
 }
 
 export type PluginSettings = Readonly<Draft>
@@ -217,6 +226,24 @@ export function parseSettings(text: string): ParsedSettings {
         draft.idleTimeout = value
         break
       }
+      case "thinking": {
+        const value = thinkingLevel(raw)
+        if (value === undefined) {
+          warnings.push('"thinking" must be a reasoning level name or null, so it is ignored')
+          break
+        }
+        draft.thinking = value
+        break
+      }
+      case "thinkingByModel": {
+        const value = thinkingLevels(raw)
+        if (value === undefined) {
+          warnings.push('"thinkingByModel" must be an object of model ids to a level name or null, so it is ignored')
+          break
+        }
+        draft.thinkingByModel = value
+        break
+      }
     }
   }
   return { settings: draft, warnings }
@@ -232,6 +259,36 @@ export function idleTimeoutSetting(raw: Schema.Json | undefined): number | false
   if (raw === false) return false
   const minutes = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.Finite)(raw))
   return minutes !== undefined && minutes >= 0 ? minutes : undefined
+}
+
+/**
+ * One `thinking` value (ARCHITECTURE §3.2): a level name, or `null` for "publish no level",
+ * which leaves Vibe's own current level in place. `undefined` is a value this build cannot
+ * read, and the caller words the warning for the place it was written.
+ */
+function thinkingLevel(raw: Schema.Json | undefined): string | null | undefined {
+  if (raw === null) return null
+  const level = Option.getOrUndefined(Schema.decodeUnknownOption(Schema.String)(raw))
+  return level !== undefined && level.length > 0 ? level : undefined
+}
+
+/**
+ * The whole `thinkingByModel` map, or `undefined` when any part of it is unreadable: a map
+ * half applied would set levels the operator never asked for, so one bad entry costs the
+ * key and earns the file's warning like any other value that does not fit.
+ */
+function thinkingLevels(raw: Schema.Json | undefined): Readonly<Record<string, string | null>> | undefined {
+  // JSON's `null` is "no value here", the same reading the options get.
+  if (raw === null) return {}
+  const file = Option.getOrUndefined(Schema.decodeUnknownOption(JSON_OBJECT)(raw))
+  if (file === undefined) return undefined
+  const levels: Record<string, string | null> = {}
+  for (const [id, value] of Object.entries(file)) {
+    const level = thinkingLevel(value)
+    if (id.length === 0 || level === undefined) return undefined
+    levels[id] = level
+  }
+  return levels
 }
 
 /**
@@ -346,8 +403,12 @@ export function resolveOptions(input: ResolveInput): ResolvedOptions {
   return { settings: draft, warnings }
 }
 
-/** The settings a repository can never set (§3.5, §5). */
-const FILE_ONLY = ["containment", "allowPayg"] as const
+/**
+ * The settings a repository can never set. `containment` (§3.5) and `allowPayg` (§5) relax a
+ * guarantee or spend money; `thinking` (§3.2) is here for a smaller reason — the level a
+ * project picks would silently overrule the user's own in every session opened inside it.
+ */
+const FILE_ONLY = ["containment", "allowPayg", "thinking", "thinkingByModel"] as const
 
 /** The one sentence a file-only option in `opencode.json` earns. */
 function ignoredOption(key: string, path: string): string {

@@ -6,7 +6,7 @@
 // and OpenCode's default stands.
 
 import { describe, expect, test } from "bun:test"
-import { parseLimits, readLimits } from "../src/model/limits.ts"
+import { outputLimits, parseLimits, readLimits } from "../src/model/limits.ts"
 
 function cache(models: unknown[]): string {
   return JSON.stringify({ abc123: { stored_at_timestamp: 1_795_953_523, payload: { models } } })
@@ -178,5 +178,148 @@ describe("the model catalogue", () => {
     expect(limits.context("mistral-medium-latest")).toBe(262_144)
     // `VIBE_HOME` is Vibe's own override, so it is honoured over `~/.vibe`.
     expect(seen[0]!.replace(/\\/g, "/")).toBe("/custom/vibe/model_catalog_cache.json")
+  })
+})
+
+describe("the aliases Vibe's catalogue lists", () => {
+  test("a model answers with the names it is published under, and nothing else", () => {
+    const limits = parseLimits(cache(MODELS))
+    expect(limits.aliases("mistral-large-4-0")).toEqual(["mistral-large-4"])
+    // A model with no aliases is not a model with an unknown list.
+    expect(limits.aliases("zai-glm-5-3-flash")).toEqual([])
+    expect(limits.aliases("not-in-the-catalogue")).toEqual([])
+  })
+
+  test("two entries for one id contribute both their lists rather than a conflict", () => {
+    // Which names a model is published under is not something two entries can disagree
+    // about the way they disagree about a window, so nothing is lost by keeping both.
+    const limits = parseLimits(
+      cache([
+        { id: "twin", aliases: ["first"] },
+        { id: "twin", aliases: ["second"] },
+      ]),
+    )
+    expect([...limits.aliases("twin")].sort()).toEqual(["first", "second"])
+  })
+
+  test("an unusable document names no alias", () => {
+    expect(parseLimits("not json").aliases("mistral-large-4-0")).toEqual([])
+    expect(readLimits({ home: "/nonexistent-vibe-home" }).aliases("mistral-large-4-0")).toEqual([])
+  })
+})
+
+describe("the output caps OpenCode's own mistral catalogue states", () => {
+  /** One models.dev row, as the provider record hands it over. */
+  function published(rows: Record<string, number>) {
+    return new Map(Object.entries(rows).map(([id, output]) => [id, { limit: { output } }]))
+  }
+
+  /** Rows as host data really arrives, so the reader's own judgement is what is measured. */
+  function rawRows(rows: Array<[string, unknown]>) {
+    const map = new Map(rows)
+    // SAFETY: every row here is a shape a catalogue can actually hold and none of it is
+    // validated, because validating it is exactly what `outputLimits` is being tested for.
+    return map as Map<string, { limit: { output: number } }>
+  }
+
+  /** Vibe's own aliases, as `parseLimits` would answer them. */
+  function aliasesOf(map: Record<string, readonly string[]>) {
+    return { aliases: (modelID: string) => map[modelID] ?? [] }
+  }
+
+  const MISTRAL = published({
+    "mistral-large-4": 262_144,
+    "mistral-medium-latest": 262_144,
+    "zai-glm-5-3": 131_072,
+    "zai-glm-5-3-flash": 131_072,
+    "deepseek-v4-1-flash-1017": 128_000,
+    // A speech model states zero, which is "no output tokens", not a cap to publish.
+    "voxtral-mini-latest": 0,
+  })
+  const ALIASES = aliasesOf({
+    "mistral-large-4-0": ["mistral-large-4"],
+    "zai-glm-5-3-flash-vibe-free": ["zai-glm-5-3-flash"],
+  })
+
+  test("an exact id answers with its own cap", () => {
+    const output = outputLimits(MISTRAL, ALIASES)
+    expect(output("deepseek-v4-1-flash-1017")).toBe(128_000)
+    expect(output("mistral-medium-latest")).toBe(262_144)
+  })
+
+  test("an alias answers when the exact id is not published", () => {
+    // Vibe's own id for the flagship is `mistral-large-4-0`; models.dev sells the same
+    // model as `mistral-large-4`.
+    const output = outputLimits(MISTRAL, ALIASES)
+    expect(output("mistral-large-4-0")).toBe(262_144)
+  })
+
+  test("a free model row reuses the cap of the alias it is published under", () => {
+    // `zai-glm-5-3-flash-vibe-free` states no cap of its own and the metered model it
+    // aliases states 131072, which is the figure the owner accepted for it.
+    const output = outputLimits(MISTRAL, ALIASES)
+    expect(output("zai-glm-5-3-flash-vibe-free")).toBe(131_072)
+  })
+
+  test("an exact id is never replaced by an alias that points elsewhere", () => {
+    // The row's own figure wins, and a row that states no usable figure falls through to
+    // the alias rather than borrowing a number from a different model.
+    const exact = outputLimits(published({ twin: 4_096, other: 8_192 }), aliasesOf({ twin: ["other"] }))
+    expect(exact("twin")).toBe(4_096)
+    const unusable = outputLimits(published({ twin: 0, other: 8_192 }), aliasesOf({ twin: ["other"] }))
+    expect(unusable("twin")).toBe(8_192)
+    const nothing = outputLimits(published({ twin: 0 }), aliasesOf({ twin: ["unpublished"] }))
+    expect(nothing("twin")).toBeUndefined()
+  })
+
+  test("aliases that disagree leave the model unknown", () => {
+    const disagreeing = outputLimits(
+      published({ one: 4_096, two: 8_192 }),
+      aliasesOf({ model: ["one", "two"] }),
+    )
+    expect(disagreeing("model")).toBeUndefined()
+    const agreeing = outputLimits(
+      published({ one: 4_096, two: 4_096 }),
+      aliasesOf({ model: ["one", "two"] }),
+    )
+    expect(agreeing("model")).toBe(4_096)
+  })
+
+  test("a cap that is zero, negative, fractional or absent is not a cap", () => {
+    const output = outputLimits(
+      rawRows([
+        ["zero", { limit: { output: 0 } }],
+        ["negative", { limit: { output: -1 } }],
+        ["fraction", { limit: { output: 1_024.5 } }],
+        ["nan", { limit: { output: Number.NaN } }],
+        ["missing", { limit: {} }],
+        ["no-limit", {}],
+      ]),
+      aliasesOf({}),
+    )
+    for (const id of ["zero", "negative", "fraction", "nan", "missing", "no-limit"]) {
+      expect(output(id)).toBeUndefined()
+    }
+  })
+
+  test("a model neither catalogue knows answers nothing", () => {
+    expect(outputLimits(MISTRAL, ALIASES)("some-new-model")).toBeUndefined()
+  })
+
+  test("no mistral provider at all is no cap, never an error", () => {
+    // The models.dev plugin is installed and activated before this one, but a host that
+    // disabled it answers nothing here and this plugin publishes OpenCode's default.
+    for (const absent of [undefined, new Map<string, { limit: { output: number } }>()]) {
+      expect(outputLimits(absent, ALIASES)("deepseek-v4-1-flash-1017")).toBeUndefined()
+    }
+  })
+
+  test("the aliases of a real catalogue reach the caps through their published names", () => {
+    // End to end over the shapes both files really hold: Vibe's own aliases come from
+    // `parseLimits`, not from a hand-written map.
+    const output = outputLimits(MISTRAL, parseLimits(cache(MODELS)))
+    expect(output("mistral-large-4-0")).toBe(262_144)
+    expect(output("zai-glm-5-3-flash-vibe-free")).toBe(131_072)
+    expect(output("deepseek-v4-1-flash-1017")).toBe(128_000)
   })
 })

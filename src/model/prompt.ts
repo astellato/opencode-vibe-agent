@@ -58,7 +58,8 @@ function json(value: unknown): string {
   }
 }
 
-function textOf(content: unknown): string[] {
+/** The lines one message's content renders to, whichever shape the host sent it in. */
+export function textOf(content: unknown): string[] {
   const lines: string[] = []
   if (typeof content === "string") return content.length === 0 ? [] : [content]
   if (!Array.isArray(content)) return []
@@ -73,7 +74,7 @@ function textOf(content: unknown): string[] {
       // payload travels beside this text as its own block (ARCHITECTURE §3.2); the
       // label stays either way, so the render — and the lineage hash over it — do
       // not depend on what the installed runtime happens to support.
-      lines.push(`[attachment: ${String(part.mediaType ?? "unknown")}]`)
+      lines.push(`[attachment: ${attachmentLabel(String(part.mediaType ?? "unknown"))}]`)
       continue
     }
     if (part.type === "tool-call") {
@@ -109,6 +110,22 @@ function block(role: string, lines: ReadonlyArray<string>): string {
  * image Vibe would reject is not offered as one (ARCHITECTURE §4.6).
  */
 export const ACP_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"])
+
+/**
+ * The label the text render puts where an attachment travelled (ARCHITECTURE §3.2).
+ *
+ * A picture is named, and one whose *type* this runtime never accepts says that it was not
+ * sent: the payload beside the label is absent by design, and a transcript would otherwise
+ * read as one the model saw. Nothing about the payload is added. A size or a count would
+ * make the label depend on bytes the saved history may no longer hold, and the label has to
+ * render from that history exactly as it did when the prompt was sent, because a fork and a
+ * revert match the two renders against each other (§3.4). A document the runtime was never
+ * asked to take is not a dropped picture, so it is named and nothing else — and a picture
+ * whose type is accepted keeps the plain label whether or not its bytes travelled.
+ */
+function attachmentLabel(type: string): string {
+  return type.startsWith("image/") && !ACP_IMAGE_TYPES.has(type) ? `${type}, not sent: unsupported type` : type
+}
 export const MAX_IMAGE_BYTES = 10 * 1024 * 1024
 /** Vibe counts image blocks per prompt, and this provider sends one prompt per turn. */
 export const MAX_IMAGES_PER_PROMPT = 8
@@ -274,8 +291,11 @@ export function transcript(
   }
 }
 
-/** The content of one request message: its parts, or the text a host may send instead. */
-export type RequestContent = string | ReadonlyArray<{ readonly type?: string; readonly text?: string }>
+/**
+ * The content of one request message: its parts, or the text a host may send instead. `text`
+ * is `null` on a provider's own compaction part, which carries nothing this render reads.
+ */
+export type RequestContent = string | ReadonlyArray<{ readonly type?: string; readonly text?: string | null }>
 
 /**
  * One user message rendered exactly as `transcript` renders it, from the shape a
@@ -286,6 +306,31 @@ export type RequestContent = string | ReadonlyArray<{ readonly type?: string; re
 export function renderRequestUser(content: RequestContent): string | undefined {
   const lines = textOf(content)
   return lines.length === 0 ? undefined : block("user", lines)
+}
+
+/**
+ * One message's lineage key, built from the shape a request carries rather than from the
+ * prompt: the `context` and `compaction` hooks both read request messages, and the key a
+ * delivered message has is this exact render. Absent for a message that renders nothing,
+ * which is one the prompt does not carry either (§3.4).
+ */
+export function requestKey(
+  content: RequestContent,
+): { readonly text: string; readonly key: string; readonly images: ReadonlyArray<ImageBlock> } | undefined {
+  const text = renderRequestUser(content)
+  if (text === undefined) return undefined
+  const images = imagesOf(content)
+  return { text, key: keyOf(text, images), images }
+}
+
+/**
+ * Whether a rendered `<user>` block is OpenCode's own compaction checkpoint (§3.4). The host
+ * stops showing the messages a compaction replaced and opens the history with this instead,
+ * so a request that starts with one has to be lined up against the delivered lineage by what
+ * the checkpoint covers, never by its text.
+ */
+export function isCheckpoint(rendered: string): boolean {
+  return blockLines(rendered)?.[0]?.startsWith(CHECKPOINT_OPEN) === true
 }
 
 /**
@@ -300,6 +345,9 @@ const COMMAND_LINE = /^\/(\S+)(?:\s[\s\S]*)?$/
 
 /** The label `textOf` renders for one attachment part; the user typed none of it. */
 const ATTACHMENT_LABEL = /^\[attachment: [^\]\n]*\]$/
+
+/** What OpenCode's own compaction checkpoint opens with (`to-llm-message.ts`). */
+const CHECKPOINT_OPEN = "<conversation-checkpoint>"
 
 /**
  * The lines a rendered `<user>` block holds: the message's own text, and a label for each
@@ -439,7 +487,7 @@ function userHistoryLines(message: BranchHistoryMessage): string[] {
     if (skill.text !== undefined) lines.push(skill.text)
   }
   if (message.text !== undefined && message.text.length > 0) lines.push(message.text)
-  for (const file of message.files ?? []) lines.push(`[attachment: ${file.mime ?? "unknown"}]`)
+  for (const file of message.files ?? []) lines.push(`[attachment: ${attachmentLabel(file.mime ?? "unknown")}]`)
   return lines
 }
 

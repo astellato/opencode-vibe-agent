@@ -59,6 +59,12 @@ export const NOTICE_LOG_LIMIT = 50
 
 /** The event a surface subscribes to, and the method it calls once at startup. */
 export const NOTICE_EVENT = "notice"
+
+/** The event a session's spend travels on, beside the notice channel (§3.6). */
+export const COST_EVENT = "cost"
+
+/** The bus name that event is published under, which is what a surface subscribes to. */
+export const COST_EVENT_TYPE = `rpc.${PLUGIN_ID}.${COST_EVENT}` as const
 export const NOTICE_METHOD = "pending"
 
 /** The event's full type: `rpc.<plugin id>.<event>`, the name the TUI's bus reports. */
@@ -173,6 +179,38 @@ const NOTICE = Schema.Struct({
 /** Whether a value is a whole notice, as a surface receives one off the bus. */
 export const isNotice: (value: unknown) => value is Notice = Schema.is(NOTICE)
 
+/** One session's spend as the live channel carries it (§3.6). */
+const SPEND = Schema.Struct({ sessionID: Schema.String, usd: Schema.Finite })
+
+/** One session's spend, as a surface receives it off the bus. */
+export type SpendEvent = Schema.Schema.Type<typeof SPEND>
+
+/** Whether a value is a whole spend event, so a surface drops what it cannot read. */
+export const isSpend: (value: unknown) => value is SpendEvent = Schema.is(SPEND)
+
+/**
+ * The live half of §3.6: every session whose spend moved, as it moves.
+ *
+ * A surface cannot ask for a figure it has not been told about — `show` and a slot `render` are
+ * synchronous — so the value reaches it through this channel, and the `cost` method is only what
+ * a surface asks once for the sessions that moved while it was not listening.
+ */
+export class CostChannel {
+  #emit: ((event: SpendEvent) => void) | undefined
+
+  /** Tells the surfaces that are listening. A spend that did not move is never published. */
+  publish(sessionID: string, usd: number): void {
+    this.#emit?.({ sessionID, usd })
+  }
+
+  attach(emit: (event: SpendEvent) => void): () => void {
+    this.#emit = emit
+    return () => {
+      if (this.#emit === emit) this.#emit = undefined
+    }
+  }
+}
+
 /**
  * The contract between the server part and a surface (ARCHITECTURE §3.10).
  *
@@ -189,9 +227,16 @@ export const NOTICES_RPC = {
       input: Schema.toStandardSchemaV1(Schema.Undefined),
       output: Schema.toStandardSchemaV1(Schema.Struct({ notices: Schema.Array(NOTICE) })),
     },
+    // What one session has spent (§3.6). Absent is not zero: it means nothing has measured that
+    // session, which is a different fact from a session that ran and was free.
+    cost: {
+      input: Schema.toStandardSchemaV1(Schema.Struct({ sessionID: Schema.String })),
+      output: Schema.toStandardSchemaV1(Schema.Struct({ usd: Schema.optional(Schema.Finite) })),
+    },
   },
   events: {
     notice: { schema: Schema.toStandardSchemaV1(NOTICE) },
+    cost: { schema: Schema.toStandardSchemaV1(SPEND) },
   },
 } satisfies Rpc.PortableDefinition
 

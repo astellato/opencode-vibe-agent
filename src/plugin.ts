@@ -18,6 +18,7 @@
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
+import { Session } from "@opencode/schema/session"
 import { Cause, Effect, Exit, Schema, Stream, type Scope } from "effect"
 import {
   AGENT_HEADER,
@@ -51,10 +52,14 @@ import {
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
+import { compactSummary } from "./acp/compaction.ts"
+import type { RequestContent } from "./model/prompt.ts"
 import { formSource } from "./acp/forms.ts"
 import { discover, strongest, type CatalogModel, type DiscoverInput, type Discovery } from "./catalog.ts"
+import { mayAdopt, titleRequest } from "./title.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
-import { readLimits } from "./model/limits.ts"
+import { outputLimits, readLimits, type Limits, type PublishedModel } from "./model/limits.ts"
+import { readPrices } from "./model/pricing.ts"
 import { sanitize } from "./redact.ts"
 import { LogFile } from "./log.ts"
 import { bundledSkill, registerSkill } from "./skill.ts"
@@ -67,11 +72,31 @@ import {
   type RuntimeResolution,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
-import { NOTICE_EVENT, NOTICES_RPC, NoticeChannel, runtimePlaceholder } from "./notices.ts"
+import {
+  COST_EVENT,
+  NOTICE_EVENT,
+  NOTICES_RPC,
+  CostChannel,
+  NoticeChannel,
+  runtimePlaceholder,
+} from "./notices.ts"
 import { Notifier } from "./notify.ts"
-import { idleTimeoutMs, readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
+import {
+  idleTimeoutMs,
+  readSettings,
+  resolveOptions,
+  settingsPath,
+  settingsWarning,
+  type PluginSettings,
+} from "./settings.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
+
+/**
+ * The host's session id, from the string a hook or an update carries. `Session.ID`
+ * is a branded string, so the brand is the whole difference (§3.3).
+ */
+const hostSessionID = (sessionID: string) => Session.ID.make(sessionID)
 
 interface CatalogCache {
   readonly models: readonly CatalogModel[]
@@ -127,7 +152,17 @@ export default Plugin.define({
       // The channel itself is soft (§2.4): a host without an `rpc` group, or one whose domain
       // refuses the definition, costs a surface that channel, never the activation that serves
       // every turn. A warning raised before it is still logged, and still replays from `pending`.
-      yield* registerNotices(() => ctx.rpc, notices, notifier)
+      // What each session has spent (§3.6), published as it moves. `readCost` is filled once the
+      // registry exists; until then a surface that asks gets "nothing measured", which is true.
+      const costs = new CostChannel()
+      let readCost: ((sessionID: string) => number | undefined) | undefined
+      yield* registerNotices(
+        () => ctx.rpc,
+        notices,
+        costs,
+        (sessionID) => readCost?.(sessionID),
+        notifier,
+      )
       const ignored = settingsWarning(settingsFile, file)
       if (ignored !== undefined) notifier.notify("warning", ignored)
       const merged = resolveOptions({ pluginOptions: options, file, path: settingsFile })
@@ -245,7 +280,32 @@ export default Plugin.define({
       // The idle retirement's bound (ARCHITECTURE §3.1): the setting is minutes, the
       // registry reads milliseconds, and `0`/`false`/absent never retire.
       const idleMs = idleTimeoutMs(merged.settings.idleTimeout)
+      // The API-equivalent price list (§3.6), filled from the provider table below. Read through a
+      // closure so a turn that starts before it is filled stays unmeasured rather than being
+      // priced at a rate this activation never saw.
+      let prices = readPrices()
+      // The host half of the title bridge (§3.3): apply a Vibe title only while the
+      // session still carries a title this plugin wrote, so a user's rename is never
+      // overwritten. An untitled session counts, because OpenCode publishes a title
+      // hook's result only after the hook returns - that write can still be pending.
+      // A failure here leaves the current title in place.
+      const adoptTitle = (input: {
+        readonly sessionID: string
+        readonly title: string
+        readonly owned: ReadonlyArray<string>
+      }) =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const sessionID = hostSessionID(input.sessionID)
+            const current = yield* ctx.session.get({ sessionID })
+            if (!mayAdopt(current.title, input.owned)) return false
+            yield* ctx.session.update({ sessionID, title: input.title })
+            return true
+          }),
+        ).catch(() => false)
       const sessions = new Sessions({
+        // A surface shows the figure from this, and asks `cost` for what it missed (§3.6).
+        onCost: (sessionID, usd) => costs.publish(sessionID, usd),
         launcher: { binary, args, env, containment },
         store,
         // Every refusal this part raises that a user has to act on is a notice, not only a
@@ -256,6 +316,8 @@ export default Plugin.define({
         // The billing switch (§5), from the file alone: `false` refuses a turn while the
         // account's allowance is spent, and a missing key follows the account.
         allowPayg: merged.settings.allowPayg ?? true,
+        // What a session is measured at when the runtime reports no charge of its own (§3.6).
+        prices: { price: (modelID) => prices.price(modelID) },
         // How long a session may have nothing to do before its child is retired (§3.1),
         // read in milliseconds so the registry decides nothing about the setting's unit.
         idleTimeoutMs: idleMs,
@@ -265,6 +327,7 @@ export default Plugin.define({
         ...(env.VIBE_AGENT_DEBUG ? { note: (event, data) => log.debug(event, data) } : {}),
         directory,
         history,
+        onTitle: adoptTitle,
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
@@ -291,6 +354,8 @@ export default Plugin.define({
               },
             }),
       })
+      // The figure a surface shows (§3.6), now that there is a registry to read it from.
+      readCost = (sessionID) => sessions.cost(sessionID)
       // The listener binds before anything is registered. A bridge that cannot bind is a
       // logged disable, exactly like a missing JavaScript runtime (§2.4): the provider
       // keeps serving, and no session declares a server nothing is listening on.
@@ -348,15 +413,23 @@ export default Plugin.define({
       // What this runtime accepts, as its own `initialize` reported it. A cache
       // written before the flag existed is text-only until discovery runs again.
       let image = cached?.image === true
+      // Vibe's own catalogue, read once per activation and again once per discovery: the
+      // file it parses is the one a refresh writes, so a publish reads what the last
+      // discovery established instead of the same file again for every reload (§3.7).
+      let limits = readLimits({ env })
       yield* ctx.provider.transform((editor) => {
-        editor.add({
-          info: {
-            ...Provider.Info.empty(PROVIDER),
-            name: PROVIDER_NAME,
-            activation: "auto",
-            package: PROVIDER_PACKAGE,
-          } as unknown as Provider.Info,
-          models: catalog.map((model) => modelInfo(model, image)) as unknown as Model.Info[],
+        // models.dev's `mistral` prices are the only API rates a plugin can reach, so they are
+        // read here, where the provider table is. A host with no Mistral provider prices nothing
+        // and every session stays unmeasured instead of being guessed at.
+        prices = readPrices({ models: editor.get(MISTRAL)?.models })
+        publishProvider(editor, {
+          catalog,
+          image,
+          aliases: limits,
+          thinking: merged.settings,
+          // `Notifier` drops a repeat of the same level and message, so a warning the
+          // transform raises on every reload is said once per activation (§3.11).
+          warn: (message) => notifier.notify("warning", message),
         })
       })
 
@@ -382,9 +455,17 @@ export default Plugin.define({
       // travel as provider-scoped headers. The session id is core's own (§3.3).
       yield* ctx.session.hook("model.request", modelRequest(generation), { providerID: PROVIDER_ID })
 
+      // The title bridge (§3.3): the hook sets `result`, so OpenCode skips the
+      // title model call. It is provider-scoped, so a non-Vibe title model keeps
+      // its own answer and Vibe client sessions never enter this path.
+      yield* ctx.session.hook("title", titleRequest(sessions), { providerID: PROVIDER_ID })
+
       // Vibe's own runtime owns retries; replaying a whole turn here could repeat
       // an effect whose result never arrived (§3.5).
       yield* ctx.session.hook("retry", vetRetry(), { providerID: PROVIDER_ID })
+
+      // OpenCode's compaction, answered by this plugin instead of by a model (§3.3).
+      yield* ctx.session.hook("compaction", compactionAnswer(sessions), { providerID: PROVIDER_ID })
 
       yield* Effect.forkScoped(
         ctx.event
@@ -537,6 +618,9 @@ export default Plugin.define({
         }
         catalog = [...next.row.models]
         image = next.row.image === true
+        // The discovery has just written Vibe's own catalogue, so this is the read that sees
+        // what it established: the aliases and windows a model is published with.
+        limits = readLimits({ env })
         // The row is written whether or not the catalogue moved: it is the cache's own
         // lifetime being renewed, and a discovery that found no change is still the
         // evidence that the next six hours need no Python cold start (§3.7).
@@ -768,6 +852,56 @@ export function vetRetry(): (event: { decision: { retry: boolean; delay?: number
     })
 }
 
+/**
+ * The request a host compaction asks for, as the plugin reads and answers it: the messages
+ * the summary would have been built from, and the result that skips the model request.
+ */
+export interface CompactionEvent {
+  readonly sessionID: string
+  readonly messages: ReadonlyArray<{ readonly role?: unknown; readonly content?: RequestContent }>
+  result?: { readonly summary: string }
+}
+
+/** What the hook needs from the registry: the delivered lineage the checkpoint covers. */
+export interface CompactionSessions {
+  observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>): void
+}
+
+/** What a compaction says when the summary cannot be drawn from the request. */
+const COMPACTION_FALLBACK =
+  "Earlier conversation, summarized by Mistral Vibe before its own compaction. The summary's text could not be " +
+  "read from this request."
+
+/**
+ * The `compaction` hook (ARCHITECTURE §3.3): OpenCode's own compaction is answered here
+ * instead of reaching the provider, which has no summary to give — Vibe's summary stays
+ * inside Vibe. The text is drawn from the request the host would have sent, in memory, and
+ * the session records what that checkpoint covered so the turn after it continues the
+ * session it has instead of starting over (§3.4). A host that asks and gets no result here
+ * still fails the compaction, which is why this answer is the whole path: nothing is sent to
+ * Vibe by it, and nothing is stored.
+ */
+export function compactionAnswer(
+  sessions: CompactionSessions,
+): (event: CompactionEvent) => Effect.Effect<void> {
+  return (event) =>
+    Effect.sync(() => {
+      const users: RequestContent[] = []
+      for (const message of event.messages) {
+        if (message.role !== "user" || message.content === undefined) continue
+        users.push(message.content)
+      }
+      sessions.observeCompaction(event.sessionID, users)
+      try {
+        event.result = { summary: compactSummary(event.messages) }
+      } catch {
+        // A request this render cannot read is still answered: failing here fails the user's
+        // turn, and the checkpoint is the host's to write with whatever it can say.
+        event.result = { summary: COMPACTION_FALLBACK }
+      }
+    })
+}
+
 /** The host events native fork/rewind reads. */
 export const BRANCH_EVENTS = [
   "session.forked",
@@ -973,6 +1107,8 @@ export function registerCommands(
 export function registerNotices(
   domain: () => Plugin.Context["rpc"] | undefined,
   notices: NoticeChannel,
+  costs: CostChannel,
+  readCost: (sessionID: string) => number | undefined,
   notifier: Notifier,
 ): Effect.Effect<void, never, Scope.Scope> {
   return Effect.gen(function* () {
@@ -980,7 +1116,15 @@ export function registerNotices(
       Effect.sync(() => {
         const rpc = domain()
         if (rpc === undefined) return Effect.succeed(undefined)
-        return rpc.register(NOTICES_RPC, { pending: () => Effect.sync(() => notices.pending()) })
+        return rpc.register(NOTICES_RPC, {
+          pending: () => Effect.sync(() => notices.pending()),
+          // The figure a surface starts after, and the sessions it never saw move.
+          cost: (input: { readonly sessionID: string }) =>
+            Effect.sync(() => {
+              const usd = readCost(input.sessionID)
+              return usd === undefined ? {} : { usd }
+            }),
+        })
       }).pipe(Effect.flatten),
     )
     if (Exit.isFailure(registered)) {
@@ -997,7 +1141,13 @@ export function registerNotices(
       // received is not worth failing the code that raised a real problem.
       Effect.runFork(registration.events.emit(NOTICE_EVENT, entry))
     })
+    // The same channel carries what a session spent (§3.6), on its own event so a surface that
+    // only wants a figure never has to filter notices to find it.
+    const detachCost = costs.attach((event) => {
+      Effect.runFork(registration.events.emit(COST_EVENT, event))
+    })
     yield* Effect.addFinalizer(() => Effect.sync(detach))
+    yield* Effect.addFinalizer(() => Effect.sync(detachCost))
   })
 }
 
@@ -1023,9 +1173,108 @@ export function sessionDirectory(session: unknown, sessionID: string): string {
   return directory
 }
 
-export function modelInfo(model: CatalogModel, image = false): Model.Info {
+/** The one provider whose models.dev catalogue supplies Vibe's output caps (§3.7). */
+const MISTRAL = Provider.ID.make("mistral")
+
+/**
+ * The two members of the provider editor this plugin's transform uses, so a test can stand
+ * one up without a host. `ProviderEditor` itself is not part of the public effect entry.
+ */
+export interface ProviderCatalog {
+  get(providerID: string): { readonly models: ReadonlyMap<string, PublishedModel> } | undefined
+  add(input: { info: Provider.Info; models: readonly Model.Info[] }): void
+}
+
+/**
+ * What this plugin publishes for its provider, and the whole of its transform body.
+ *
+ * The output cap is read from OpenCode's own `mistral` catalogue here rather than stored
+ * beside the catalogue: models.dev is another plugin's answer and can move without this one
+ * re-discovering, so the transform asks it each time it publishes (ARCHITECTURE §3.7). The
+ * same pass settles what `Default` selects for each model (§3.2).
+ */
+export function publishProvider(
+  editor: ProviderCatalog,
+  input: {
+    readonly catalog: readonly CatalogModel[]
+    readonly image: boolean
+    /** Vibe's own catalogue, for the aliases another catalogue may know a model by. */
+    readonly aliases: Pick<Limits, "aliases">
+    /** The plugin's own file, for the level `Default` selects (§3.12). */
+    readonly thinking?: Pick<PluginSettings, "thinking" | "thinkingByModel">
+    /** Where a setting this catalogue cannot honour is reported; repeats are the caller's to drop. */
+    readonly warn: (message: string) => void
+  },
+): void {
+  const output = outputLimits(editor.get(MISTRAL)?.models, input.aliases)
+  const level = defaultThinking(input.catalog, input.thinking ?? {}, input.warn)
+  editor.add({
+    info: {
+      ...Provider.Info.empty(PROVIDER),
+      name: PROVIDER_NAME,
+      activation: "auto",
+      package: PROVIDER_PACKAGE,
+    } as unknown as Provider.Info,
+    models: input.catalog.map((model) =>
+      modelInfo(model, input.image, output(model.id), level(model.id)),
+    ) as unknown as Model.Info[],
+  })
+}
+
+/**
+ * What OpenCode's `Default` variant selects for one model (ARCHITECTURE §3.2).
+ *
+ * Precedence is the per-model entry, then the file's global value, then nothing at all —
+ * which is the model's own strongest advertised level, the behaviour without the setting.
+ * `null` is a choice too: it publishes no level, so Vibe's own current one stands and this
+ * plugin writes nothing (§3.2's `input.thinking === undefined` path).
+ *
+ * A level the model does not advertise is never published, because Vibe refuses a level its
+ * selector does not hold: the strongest level is used instead and the setting is named once.
+ * A per-model entry naming a model this catalogue does not hold can never apply, so it is
+ * reported and skipped rather than left looking as if it did something.
+ */
+export function defaultThinking(
+  catalog: readonly CatalogModel[],
+  settings: Pick<PluginSettings, "thinking" | "thinkingByModel">,
+  warn: (message: string) => void,
+): (modelID: string) => string | null | undefined {
+  const known = new Set(catalog.map((model) => model.id))
+  const byModel = settings.thinkingByModel ?? {}
+  for (const id of Object.keys(byModel)) {
+    if (known.has(id)) continue
+    warn(
+      `thinking.unknown-model the setting names ${JSON.stringify(id)}, which this catalogue does not hold, ` +
+        "so it is ignored",
+    )
+  }
+  return (modelID) => {
+    const perModel = byModel[modelID]
+    const chosen = perModel === undefined ? settings.thinking : perModel
+    if (chosen === undefined || chosen === null) return chosen
+    const model = catalog.find((entry) => entry.id === modelID)
+    if (model !== undefined && model.thinking.includes(chosen)) return chosen
+    warn(
+      `thinking.unsupported ${JSON.stringify(chosen)} is not a level ${JSON.stringify(modelID)} advertises, ` +
+        "so its own strongest level is used",
+    )
+    return undefined
+  }
+}
+
+/**
+ * One model's published info. `thinking` is the level `Default` selects: absent is the
+ * model's own strongest (§3.2), `null` publishes none at all, and a value is written as
+ * given — `defaultThinking` is what decides it and what refuses a level the model lacks.
+ */
+export function modelInfo(
+  model: CatalogModel,
+  image = false,
+  output?: number,
+  thinking?: string | null,
+): Model.Info {
   const defaults = Model.Info.default(PROVIDER, Model.ID.make(model.id))
-  const effort = strongest(model.thinking)
+  const effort = thinking === undefined ? strongest(model.thinking) : thinking
   return {
     ...defaults,
     name: model.name,
@@ -1044,22 +1293,23 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
     // ACP publishes no window, so this is either the catalogue's
     // `max_context_length` or OpenCode's own default when it establishes none.
     // `usage_update.size` is Vibe's compaction budget, never used here (§3.6).
-    // Vibe publishes no output cap either: generation is its own, and the default
-    // stands rather than a zero that would read as "no output at all".
-    limit: { context: model.context ?? defaults.limit.context, output: defaults.limit.output },
+    // Vibe publishes no output cap either, so this is the one OpenCode's own models.dev
+    // catalogue states for the same model (`outputLimits`), and the host's default stands
+    // where it states none: a zero would read as "no output at all".
+    limit: { context: model.context ?? defaults.limit.context, output: output ?? defaults.limit.output },
     variants: model.thinking.map((level) => ({
       id: Model.VariantID.make(level),
       settings: { thinking: level },
     })),
     // The model's own settings are what OpenCode's `Default` variant resolves to
-    // (it selects no variant), so the strongest advertised effort goes here: a
-    // model that advertises `off`/`low`/`high`/`max` defaults to `max`, and one
-    // that stops at `high` defaults to `high`. An explicit variant, an OMO agent's
-    // `variant` and the approval policy (§4.4) all override it, because they are
-    // merged over these settings.
+    // (it selects no variant), so the strongest advertised effort goes here unless the
+    // operator's own file names a level or `null`: a model that advertises
+    // `off`/`low`/`high`/`max` defaults to `max`, and one that stops at `high` defaults to
+    // `high`. An explicit variant, an OMO agent's `variant` and the approval policy (§4.4)
+    // all override it, because they are merged over these settings.
     settings: {
       mode: DEFAULT_APPROVAL_MODE,
-      ...(effort === undefined ? undefined : { thinking: effort }),
+      ...(effort === undefined || effort === null ? undefined : { thinking: effort }),
     },
   } as unknown as Model.Info
 }

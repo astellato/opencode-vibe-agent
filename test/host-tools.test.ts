@@ -886,6 +886,12 @@ describe("a parked bridged call", () => {
     // The continuation reports only what Vibe did after the park returned.
     expect(finish(turn2.parts)!.usage.inputTokens.total).toBe(2_000)
     expect(finish(turn2.parts)!.usage.outputTokens.total).toBe(30)
+    // Neither snapshot carries a cache read, so each side states its whole prompt as the
+    // non-cached part and the meter reads 3000 over the two streams — the turn once, with
+    // no input counted twice and none reported as an empty context.
+    expect(ended.usage.inputTokens.noCache).toBe(1_000)
+    expect(finish(turn2.parts)!.usage.inputTokens.noCache).toBe(2_000)
+    expect((ended.usage.inputTokens.noCache ?? 0) + (finish(turn2.parts)!.usage.inputTokens.noCache ?? 0)).toBe(3_000)
     await h.dispose()
   })
 

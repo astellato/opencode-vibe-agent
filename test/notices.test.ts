@@ -15,8 +15,10 @@ import {
   NOTICE_TITLE,
   NOTICES_RPC,
   NoticeChannel,
+  COST_EVENT_TYPE,
   NoticeLog,
   isNotice,
+  isSpend,
   notice,
   noticeId,
   noticeKey,
@@ -117,14 +119,38 @@ describe("the log a surface replays", () => {
 })
 
 describe("the contract between the server and a surface", () => {
-  test("it is the plugin's own rpc, with one method and one event", () => {
-    // Both surfaces hardcode these names: the TUI subscribes to the event type and the GUI
-    // reads it off the same string. A rename here is a silent surface, so the names are
+  test("it is the plugin's own rpc, with the methods and events its surfaces read", () => {
+    // Both surfaces hardcode these names: the TUI subscribes to the event types and the GUI
+    // reads them off the same strings. A rename here is a silent surface, so the names are
     // pinned rather than derived in a test that would agree with any change.
     expect(NOTICES_RPC.id).toBe(PLUGIN_ID)
     expect(NOTICE_EVENT_TYPE).toBe("rpc.opencode-vibe-agent.notice")
-    expect(Object.keys(NOTICES_RPC.methods)).toEqual(["pending"])
-    expect(Object.keys(NOTICES_RPC.events)).toEqual(["notice"])
+    // The footer's figure (§3.6) travels on this one, beside the notices, so one channel carries
+    // everything a surface shows and a surface subscribes to one place.
+    expect(COST_EVENT_TYPE).toBe("rpc.opencode-vibe-agent.cost")
+    expect(Object.keys(NOTICES_RPC.methods)).toEqual(["pending", "cost"])
+    expect(Object.keys(NOTICES_RPC.events)).toEqual(["notice", "cost"])
+  })
+
+  test("`cost` asks for one session's figure, and answers nothing when it has none", async () => {
+    const input = NOTICES_RPC.methods.cost.input
+    expect(await refused(input["~standard"].validate({ sessionID: "ses_1" }))).toBe(false)
+    // A call without a session names nothing to look up, so the contract refuses it rather than
+    // answering for a session the caller did not ask about.
+    expect(await refused(input["~standard"].validate({}))).toBe(true)
+    const output = NOTICES_RPC.methods.cost.output
+    expect(output["~standard"].validate({ usd: 0.42 })).toEqual({ value: { usd: 0.42 } })
+    // "Nothing measured" is a shape, not an absent field a surface has to guess at.
+    expect(output["~standard"].validate({})).toEqual({ value: {} })
+    expect(await refused(output["~standard"].validate({ usd: "free" }))).toBe(true)
+  })
+
+  test("a spend event names its session, and one that does not is not one", () => {
+    expect(isSpend({ sessionID: "ses_1", usd: 0.42 })).toBe(true)
+    expect(isSpend({ sessionID: "ses_1" })).toBe(false)
+    expect(isSpend({ usd: 0.42 })).toBe(false)
+    expect(isSpend({ sessionID: "ses_1", usd: Number.NaN })).toBe(false)
+    expect(isSpend(undefined)).toBe(false)
   })
 
   test("`pending` takes no input", async () => {

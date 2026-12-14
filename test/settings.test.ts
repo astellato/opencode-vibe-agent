@@ -64,6 +64,8 @@ describe("a settings file", () => {
       bridgeBinary: "/usr/local/bin/node",
       allowPayg: true,
       idleTimeout: 5,
+      thinking: "low",
+      thinkingByModel: { "deepseek-v4-1-flash-1017": "max" },
     })
     const parsed = parseSettings(text)
     expect(parsed.settings.binary).toBe("/opt/vibe/bin/vibe-acp")
@@ -76,6 +78,9 @@ describe("a settings file", () => {
     expect(parsed.settings.allowPayg).toBe(true)
     // Minutes, kept as written: `0` and `false` are the off switch (§3.1).
     expect(parsed.settings.idleTimeout).toBe(5)
+    // The level `Default` selects (§3.2), and the per-model overrides of it.
+    expect(parsed.settings.thinking).toBe("low")
+    expect(parsed.settings.thinkingByModel).toEqual({ "deepseek-v4-1-flash-1017": "max" })
     expect(parsed.warnings).toEqual([])
   })
 
@@ -83,6 +88,47 @@ describe("a settings file", () => {
     expect(parseSettings('{ "idleTimeout": false }').settings.idleTimeout).toBe(false)
     expect(parseSettings('{ "idleTimeout": 0 }').settings.idleTimeout).toBe(0)
     expect(parseSettings('{ "idleTimeout": 0 }').warnings).toEqual([])
+  })
+
+  test("`thinking: null` is a choice, not a bad value", () => {
+    // `null` publishes no level at all, so Vibe's own current one stands.
+    const parsed = parseSettings('{ "thinking": null }')
+    expect(parsed.settings.thinking).toBeNull()
+    expect(parsed.warnings).toEqual([])
+  })
+
+  test("a per-model `null` outranks the global level", () => {
+    const parsed = parseSettings('{ "thinking": "low", "thinkingByModel": { "one": null } }')
+    expect(parsed.settings.thinkingByModel).toEqual({ one: null })
+    expect(parsed.warnings).toEqual([])
+  })
+
+  test("`thinkingByModel: null` sets no override, and is not a bad value", () => {
+    const parsed = parseSettings('{ "thinkingByModel": null }')
+    expect(parsed.settings.thinkingByModel).toEqual({})
+    expect(parsed.warnings).toEqual([])
+  })
+
+  test.each([
+    ['{ "thinking": "" }', '"thinking" must be a reasoning level name or null, so it is ignored'],
+    ['{ "thinking": 3 }', '"thinking" must be a reasoning level name or null, so it is ignored'],
+    [
+      '{ "thinkingByModel": { "one": true } }',
+      '"thinkingByModel" must be an object of model ids to a level name or null, so it is ignored',
+    ],
+    [
+      '{ "thinkingByModel": ["one"] }',
+      '"thinkingByModel" must be an object of model ids to a level name or null, so it is ignored',
+    ],
+    [
+      '{ "thinkingByModel": { "": "low" } }',
+      '"thinkingByModel" must be an object of model ids to a level name or null, so it is ignored',
+    ],
+  ])("%p is one warning, and sets nothing", (text, expected) => {
+    const parsed = parseSettings(text)
+    expect(parsed.settings.thinking).toBeUndefined()
+    expect(parsed.settings.thinkingByModel).toBeUndefined()
+    expect(parsed.warnings).toEqual([expected])
   })
 
   test("`hostTools: null` turns the bridge off and is not a bad value", () => {
@@ -219,20 +265,26 @@ describe("what outranks what", () => {
     expect(resolved.settings.hostTools).toEqual(["subagent"])
   })
 
-  test.each(["containment", "allowPayg"])("`%s` is read from the file alone", (key) => {
-    // A cloned project's `opencode.json` can set plugin options, so a value that relaxes
-    // containment or spends money must not be reachable from there.
-    const resolved = resolveOptions({
-      pluginOptions: { [key]: key === "containment" ? "taskkill" : true },
-      file: parseSettings("{}"),
-      path,
-    })
-    expect(resolved.settings.containment).toBeUndefined()
-    expect(resolved.settings.allowPayg).toBeUndefined()
-    expect(resolved.warnings).toEqual([
-      `vibe-agent: the plugin option "${key}" is ignored: it is read only from ${path}`,
-    ])
-  })
+  test.each(["containment", "allowPayg", "thinking", "thinkingByModel"])(
+    "`%s` is read from the file alone",
+    (key) => {
+      // A cloned project's `opencode.json` can set plugin options, so a value that relaxes
+      // containment or spends money must not be reachable from there. The `Default` level
+      // is here for a smaller reason: a project's pick would silently overrule the user's.
+      const resolved = resolveOptions({
+        pluginOptions: { [key]: key === "containment" ? "taskkill" : true },
+        file: parseSettings("{ }"),
+        path,
+      })
+      expect(resolved.settings.containment).toBeUndefined()
+      expect(resolved.settings.allowPayg).toBeUndefined()
+      expect(resolved.settings.thinking).toBeUndefined()
+      expect(resolved.settings.thinkingByModel).toBeUndefined()
+      expect(resolved.warnings).toEqual([
+        `vibe-agent: the plugin option "${key}" is ignored: it is read only from ${path}`,
+      ])
+    },
+  )
 
   test("an absent file-only option says nothing", () => {
     expect(resolveOptions({ pluginOptions: {}, file: parseSettings("{}"), path }).warnings).toEqual([])

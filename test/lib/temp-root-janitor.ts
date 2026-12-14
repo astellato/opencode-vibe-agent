@@ -1,4 +1,4 @@
-// Removes one finished run's temp root (CONTRIBUTING "Verification").
+// Removes one finished run's temp root (CONTRIBUTING "Tests and the fake runtime").
 //
 // `bun test` runs no `process.on("exit")` listener, so the suite cannot remove its own
 // root; this janitor is started detached by the preload and removes the root once the

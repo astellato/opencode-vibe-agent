@@ -12,7 +12,7 @@
 
 import { describe, expect, test } from "bun:test"
 import type { LanguageModelV3Prompt } from "@ai-sdk/provider"
-import { MAX_IMAGES_PER_PROMPT, transcript } from "../src/model/prompt.ts"
+import { MAX_IMAGES_PER_PROMPT, renderUser, transcript } from "../src/model/prompt.ts"
 
 const PNG =
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -39,15 +39,49 @@ describe("what a prompt may carry as an image", () => {
     }
   })
 
-  test("a media type Vibe rejects stays text, and keeps its placeholder", () => {
+  test("a media type Vibe rejects stays text, and its placeholder says why", () => {
     // OpenCode's composer happily accepts these, so the runtime would be handed a
-    // prompt it refuses before any turn runs.
+    // prompt it refuses before any turn runs. The label says the picture was not sent,
+    // because the transcript would otherwise read as one the model was shown.
     for (const mimeType of ["image/avif", "image/tiff", "image/svg+xml", "image/heic"]) {
       const rendered = transcript(message([{ type: "file", mediaType: mimeType, data: PNG }]))
       expect(imagesOf(message([{ type: "file", mediaType: mimeType, data: PNG }]))).toEqual([])
-      // Nothing is lost from the conversation: the text still names the attachment.
-      expect(rendered.users[0]).toContain(`[attachment: ${mimeType}]`)
+      expect(rendered.users[0]).toContain(`[attachment: ${mimeType}, not sent: unsupported type]`)
     }
+  })
+
+  test("only an image the runtime refuses says it was not sent", () => {
+    // A document is one the runtime was never asked to take, so nothing was dropped and
+    // there is nothing to explain. A picture whose type it does take keeps the plain
+    // label too, whatever happens to its bytes: a reason drawn from the payload would
+    // stop the label rendering the same from a saved history (§3.4).
+    const documents = ["application/pdf", "text/markdown", "application/octet-stream"]
+    for (const mimeType of documents) {
+      const rendered = transcript(message([{ type: "file", mediaType: mimeType, data: PNG }]))
+      expect(rendered.users[0]).toContain(`[attachment: ${mimeType}]`)
+      expect(rendered.users[0]).not.toContain("not sent")
+    }
+    for (const mimeType of ["image/png", "image/webp"]) {
+      const rendered = transcript(message([{ type: "file", mediaType: mimeType, data: sized(11 * 1024 * 1024) }]))
+      expect(rendered.users[0]).toContain(`[attachment: ${mimeType}]`)
+      expect(rendered.users[0]).not.toContain("not sent")
+    }
+  })
+
+  test("the stored history renders the same label, so a fork or a revert still matches", () => {
+    // A branch compares the render of the request against the render of what the host
+    // saved, so the one label is one function. The payload's fate never enters it: the
+    // history keeps the media type and not the bytes.
+    for (const mimeType of ["image/avif", "image/png", "application/pdf"]) {
+      const request = transcript(message([{ type: "file", mediaType: mimeType, data: PNG }])).users[0]
+      const stored = renderUser({ type: "user", text: "look", files: [{ mime: mimeType }] })
+      expect(stored).toBe(request)
+    }
+    // The same, with no media type at all: both sides say `unknown` rather than one of them
+    // rendering an empty label.
+    expect(renderUser({ type: "user", text: "look", files: [{}] })).toBe(
+      transcript(message([{ type: "file" }])).users[0],
+    )
   })
 
   test("a payload past the size the runtime accepts stays text", () => {

@@ -13,6 +13,7 @@ import { join, sep } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE, followUp, transcript } from "../src/model/prompt.ts"
 import { finishReason, type FinishReason } from "../src/model/convert.ts"
+import { readPrices } from "../src/model/pricing.ts"
 import type { HistoryMessage } from "../src/acp/sessions.ts"
 import { VibeLanguageModel } from "../src/model/language-model.ts"
 import { running } from "../src/runtime/process.ts"
@@ -38,7 +39,7 @@ import {
   type Harness,
   type LogEntry,
 } from "./lib/harness.ts"
-import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
+import type { LanguageModelV3Prompt, LanguageModelV3StreamPart, LanguageModelV3Usage } from "@ai-sdk/provider"
 
 const WINDOWS = process.platform === "win32"
 
@@ -2159,6 +2160,36 @@ describe("A7 foreign provider history", () => {
     await h.dispose()
   })
 
+  test("an attachment this runtime refuses is carried as the label that says so", async () => {
+    // One label function renders both sides of the boundary, and what it says depends on the
+    // media type alone — the host keeps that and not the bytes. So a stored `image/tiff`
+    // renders exactly as the request renders it, the delta lines up, and the reason a size
+    // or a count would have added is deliberately absent (§3.4).
+    const { history, h } = opening(["first", "second"], { imageCapability: true })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+
+    history.push(
+      storedAssistant("f1", spoken("Right."), "vibe-agent"),
+      storedUser("u9", "and this", [{ mime: "image/tiff" }]),
+      storedAssistant("f2", spoken("a diagram nobody sent")),
+    )
+    const next = request([
+      ...userPrompt("one"),
+      { role: "assistant", content: spoken("Right.") },
+      { role: "user", content: [{ type: "text", text: "and this" }, { type: "file", mediaType: "image/tiff", data: "AAAA" }] },
+      { role: "assistant", content: spoken("a diagram nobody sent") },
+      { role: "user", content: [{ type: "text", text: "three" }] },
+    ])
+    await driveTurn(h.sessions, { prompt: next })
+
+    // The refused picture is text history and never a block, and the catch-up carries the
+    // same sentence the request render produced.
+    const blocks = sent(h, 1)
+    expect(blocks?.map((block) => block.type)).toEqual(["text"])
+    expect(String(blocks?.[0]?.text)).toContain("[attachment: image/tiff, not sent: unsupported type]")
+    await h.dispose()
+  })
+
   test("every row the host sends as user text is carried as the block it sends", async () => {
     // The foreign answer the delta carries after those rows, and the message being sent.
     const after = "<assistant>\nThe number is 4729.\n</assistant>\n\n<user>\nthree\n</user>"
@@ -2526,7 +2557,7 @@ describe("A9 streaming and usage", () => {
     await h.dispose()
   })
 
-  test("a counter that went backwards cannot bracket a call, so the prompt stays unknown", async () => {
+  test("a counter that went backwards cannot bracket a call, so the prompt is a lower bound", async () => {
     const h = harness({
       usages: [
         { inputTokens: 500, outputTokens: 10 },
@@ -2539,10 +2570,10 @@ describe("A9 streaming and usage", () => {
     })
     await driveTurn(h.sessions, { prompt: userPrompt("one") })
     const second = await driveTurn(h.sessions, { prompt: conversation("one", "two") })
-    // The counters restarted, so no delta describes the final call: the prompt is
-    // left unknown rather than reported as the whole reset count. Output is still a
-    // reading of its own, and a reset still reports that reading whole.
-    expect(finish(second)!.usage.inputTokens.total).toBeUndefined()
+    // The counters restarted, so no delta describes the final call: the prompt comes from
+    // `used` less this turn's output, which is a lower bound because a turn's output is at
+    // least the newest call's. Output is still a reading of its own, and a reset reports it whole.
+    expect(finish(second)!.usage.inputTokens.total).toBe(40)
     expect(finish(second)!.usage.outputTokens.total).toBe(5)
     await h.dispose()
   })
@@ -2668,8 +2699,9 @@ test("output a turn reported from its reply is not counted again by the next sna
   // once is the whole of it, and the snapshot found nothing left to charge.
   expect(reported).toEqual([5, 0])
   // The count it did grow by brackets no call — `used` measures one, and this delta is the
-  // session's — so the prompt stays unknown rather than being guessed.
-  expect(finish(second.parts)!.usage.inputTokens.total).toBeUndefined()
+  // session's — so the prompt is the lower bound `used` allows: 105, which is that call's own
+  // input plus its output, and this turn's output was already counted by the reply.
+  expect(finish(second.parts)!.usage.inputTokens.total).toBe(105)
   await h.dispose()
 })
 
@@ -2915,24 +2947,29 @@ describe("context occupancy", () => {
     await h.dispose()
   })
 
-  test("a coalesced pair of calls cannot bracket one call, so the prompt stays unknown", async () => {
-    // Two calls between one pair of snapshots: the delta (220) is not the final
-    // call's own (200), so the split is unknown rather than reported as 220.
+  test("a coalesced pair of calls cannot bracket one call, so the prompt is a lower bound", async () => {
+    // Two calls between one pair of snapshots: the delta (220) is not the final call's own
+    // (200), so the counters cannot say what that call's prompt was. What they can say is
+    // that it was no more than `used` less this turn's output.
     const h = harness({
       usages: [{ inputTokens: 300, outputTokens: 30 }],
       turns: [
         [
-          { usage: { promptTokens: 100, completionTokens: 10, used: 110 } },
-          { usage: { promptTokens: 300, completionTokens: 30, used: 200 } },
+          { usage: { promptTokens: 110, completionTokens: 10, used: 120 } },
+          { usage: { promptTokens: 330, completionTokens: 40, used: 220 } },
           { text: "a" },
         ],
       ],
     })
-    const result = await driveTurn(h.sessions, { prompt: userPrompt("one") })
-    expect(finish(result)!.usage.inputTokens.total).toBeUndefined()
-    expect(finish(result)!.usage.inputTokens.cacheRead).toBeUndefined()
+    const coalesced = finish(await driveTurn(h.sessions, { prompt: userPrompt("one") }))!.usage
+    // `used` 220 less this turn's 40: a prompt the real one is never smaller than, because
+    // the counters' 220 delta spans both calls.
+    expect(coalesced.inputTokens.total).toBe(180)
+    // The bracket shows no cache read, so none is reported: a read the counters do not
+    // show is not invented to fill the prompt.
+    expect(coalesced.inputTokens.cacheRead).toBeUndefined()
     // What the turn itself reported is still accounted.
-    expect(finish(result)!.usage.outputTokens.total).toBe(30)
+    expect(coalesced.outputTokens.total).toBe(40)
     await h.dispose()
   })
 
@@ -3087,6 +3124,21 @@ describe("session control", () => {
     expect(writes(h, "mode")).toEqual(["ask", "auto-approve"])
     // The model is this session's own by now: a matching value needs no write.
     expect(writes(h, "model")).toEqual(["test-model"])
+    await h.dispose()
+  })
+
+  test("a turn with no level writes none, so Vibe's own stands", async () => {
+    // `thinking: null` in the plugin's own file publishes no level (§3.2), and the model
+    // then carries no `thinking` setting at all. What reaches the session is no level: the
+    // model and the mode are the whole of what a turn applies, and Vibe keeps the level its
+    // own configuration holds.
+    const h = harness({
+      models: [{ id: "test-model", name: "Test", thinking: ["low", "high"] }],
+      turns: [[{ text: "a" }]],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("one") })
+    expect(selections(h)).toEqual(["model:test-model", "mode:ask"])
+    expect(writes(h, "thinking")).toEqual([])
     await h.dispose()
   })
 
@@ -3946,5 +3998,220 @@ describe("attached images", () => {
     expect(String(blocks[0]!.text)).toContain("<opencode-transcript>")
     expect(String(blocks[0]!.text)).not.toContain("[attachment:")
     await h.dispose()
+  })
+})
+
+// §3.6: the meter reads one number out of an assistant message — the non-cached input —
+// and compaction anchors on it, so a reading with no input is an empty context bar. Vibe
+// omits `cachedReadTokens` when it is zero, and its `used` measures the newest call alone;
+// these pin what each shape is allowed to say.
+describe("the context a turn reports", () => {
+  /** One turn against the fake, answered with the usage its finish reported. */
+  async function reading(
+    script: Parameters<typeof harness>[0],
+    options: { readonly prompt?: LanguageModelV3Prompt; readonly storage?: MemoryStorage } = {},
+  ) {
+    const h = harness(script, options.storage === undefined ? {} : { storage: options.storage })
+    const usage = finish(await driveTurn(h.sessions, { prompt: options.prompt ?? userPrompt("one") }))!.usage
+    return { usage, done: () => h.dispose() }
+  }
+
+  /** What OpenCode's own meter reads: the non-cached input, the cache read, and the output. */
+  function occupancy(usage: LanguageModelV3Usage) {
+    return (usage.inputTokens.noCache ?? 0) + (usage.inputTokens.cacheRead ?? 0) + (usage.outputTokens.total ?? 0)
+  }
+
+  test("a counter with no cache reads at all still reports its input", async () => {
+    // The load's counters carry no `cachedTokens`, and neither does the turn's snapshot, so
+    // there is no cache-read delta to subtract. Reading that as "unknown" left the meter with
+    // no input at all, which is the reading this fixes.
+    const storage = new MemoryStorage()
+    seeded(storage, userPrompt("one"))
+    const { usage, done } = await reading(
+      {
+        load: {},
+        usages: [{ inputTokens: 50, outputTokens: 20 }],
+        turns: [[{ usage: { promptTokens: 950, completionTokens: 120, used: 70 } }, { text: "a" }]],
+      },
+      { prompt: conversation("one", "two"), storage },
+    )
+    // The bracket reproduces `used`, so this is the exact final call: 50 in, 20 out.
+    expect(usage.inputTokens).toMatchObject({ total: 50, noCache: 50 })
+    // Nothing reported a cache read, so none is claimed.
+    expect(usage.inputTokens.cacheRead).toBeUndefined()
+    expect(occupancy(usage)).toBe(70)
+    await done()
+  })
+
+  test("a cache read that did not move is a known zero", async () => {
+    const { usage, done } = await reading({
+      turns: [
+        [
+          { usage: { promptTokens: 100, completionTokens: 10, cachedTokens: 40, used: 110 } },
+          { usage: { promptTokens: 200, completionTokens: 20, cachedTokens: 40, used: 110 } },
+          { text: "a" },
+        ],
+      ],
+    })
+    expect(usage.inputTokens).toMatchObject({ total: 100, cacheRead: 0, noCache: 100 })
+    await done()
+  })
+
+  test("a cache read the bracket shows travels as the read it is", async () => {
+    const { usage, done } = await reading({
+      turns: [
+        [
+          { usage: { promptTokens: 100, completionTokens: 10, cachedTokens: 30, used: 110 } },
+          { usage: { promptTokens: 200, completionTokens: 20, cachedTokens: 90, used: 110 } },
+          { text: "a" },
+        ],
+      ],
+    })
+    // 100 in, 60 of it read from the cache: the two halves are still one prompt.
+    expect(usage.inputTokens).toMatchObject({ total: 100, cacheRead: 60, noCache: 40 })
+    await done()
+  })
+
+  test("a bracket that does not reproduce `used` reports the lower bound it allows", async () => {
+    // One snapshot whose delta (300 + 30) is not what Vibe measured (200): the counters span
+    // more than one call. `used` less this turn's output is a prompt the real one is never
+    // smaller than, so the meter under-reads by the extra output at most.
+    const { usage, done } = await reading({
+      usages: [{ inputTokens: 170, outputTokens: 30 }],
+      turns: [[{ usage: { promptTokens: 300, completionTokens: 30, used: 200 } }, { text: "a" }]],
+    })
+    expect(usage.inputTokens.total).toBe(170)
+    expect(usage.inputTokens.noCache).toBe(170)
+    expect(usage.outputTokens.total).toBe(30)
+    await done()
+  })
+
+  test("an output larger than `used` leaves the prompt at zero, never below it", async () => {
+    // `used` smaller than the turn's own output cannot happen in a matched bracket, and the
+    // subtraction must not go negative when it does.
+    const { usage, done } = await reading({
+      usages: [{ inputTokens: 0, outputTokens: 30 }],
+      turns: [[{ usage: { promptTokens: 300, completionTokens: 30, used: 5 } }, { text: "a" }]],
+    })
+    expect(usage.inputTokens.total).toBe(0)
+    expect(usage.inputTokens.noCache).toBe(0)
+    await done()
+  })
+
+  test("no `used` means no prompt, however well the counters bracket", async () => {
+    const { usage, done } = await reading({
+      usages: [{ inputTokens: 20, outputTokens: 12 }],
+      turns: [
+        [
+          { usage: { promptTokens: 100, completionTokens: 10 } },
+          { usage: { promptTokens: 200, completionTokens: 20 } },
+          { text: "a" },
+        ],
+      ],
+    })
+    // Nothing measured the newest call, so nothing may be inferred from the counters.
+    expect(usage.inputTokens.total).toBeUndefined()
+    expect(usage.outputTokens.total).toBe(20)
+    await done()
+  })
+
+  test("a turn whose output is unknown reports no prompt rather than `used`", async () => {
+    // A reopened session with no counters has no baseline, so nothing says how much of the
+    // session's output this turn already had. `used` is then a prompt *and* an output, and
+    // reporting it as the prompt would state a context larger than the real one.
+    const storage = await savedRow()
+    const { usage, done } = await reading(
+      {
+        load: { omitCounters: true },
+        usages: [{ inputTokens: 900, outputTokens: 7 }],
+        turns: [[{ usage: { promptTokens: 900, completionTokens: 100, used: 1_000 } }, { text: "a" }]],
+      },
+      { prompt: conversation("one", "two"), storage },
+    )
+    expect(usage.inputTokens.total).toBeUndefined()
+    expect(usage.inputTokens.noCache).toBeUndefined()
+    // The reply measured this turn's output, so that number is still reported.
+    expect(usage.outputTokens.total).toBe(7)
+    await done()
+  })
+})
+
+// §3.6: what a session spent is added up from the runtime's own cumulative charge, and only
+// a runtime that reports none is reconstructed from its counters. Both readings are meters:
+// a reading at or above the last adds its rise, a reading below it is a meter that restarted
+// and its whole value is what ran since. The row keeps the total beside the reading it came
+// from, so a restart is a delta from there and never a second charge for the same spend.
+describe("a session's spend", () => {
+  /** Vibe's own charge on one snapshot, as the runtime reports it (`Cost`). */
+  const charged = (amount: number) => ({ amount, currency: "USD" })
+
+  /** Every total the plugin reported through `onCost`, in the order it reported them. */
+  function spending() {
+    const costs: number[] = []
+    return { costs, onCost: (_sessionID: string, usd: number) => costs.push(usd) }
+  }
+
+  /** The `mistral` price table, for the reconstruction a charge must beat. */
+  function priced() {
+    return readPrices({
+      models: new Map([["test-model", { cost: [{ input: 3, output: 15, cache: { read: 0.3 } }] }]]),
+    })
+  }
+
+  /** What the row storage holds for this session. */
+  function row(storage: MemoryStorage): { readonly cost?: unknown } | undefined {
+    // SAFETY: the row is this plugin's own, written by `rowOf` through this storage.
+    return storage.values.get(STORAGE_SESSION + "session-1") as { readonly cost?: unknown } | undefined
+  }
+
+  test("a runtime's charge is the reading, and a price of the same counters never joins it", async () => {
+    const { costs, onCost } = spending()
+    const h = harness(
+      {
+        // One snapshot carrying both readings: the $0.25 Vibe priced, and the million prompt
+        // tokens a reconstruction would price at $3.00 of its own.
+        turns: [[{ usage: { promptTokens: 1_000_000, cost: charged(0.25) } }, { text: "a" }]],
+      },
+      { prices: priced(), onCost },
+    )
+    expect(text(await h.drive({ prompt: userPrompt("one") }))).toBe("a")
+    expect(costs).toEqual([0.25])
+    await h.dispose()
+  })
+
+  test("a reading the runtime repeats adds nothing", async () => {
+    const { costs, onCost } = spending()
+    const h = harness(
+      {
+        turns: [[{ usage: { cost: charged(0.25) } }, { usage: { cost: charged(0.25) } }, { text: "a" }]],
+      },
+      { onCost },
+    )
+    await h.drive({ prompt: userPrompt("one") })
+    // The same cumulative charge twice is one charge, so nothing is reported for the repeat.
+    expect(costs).toEqual([0.25])
+    await h.dispose()
+  })
+
+  test("a spend the row kept and a meter that restarted add only what the new reading ran", async () => {
+    const storage = new MemoryStorage()
+    const first = harness(
+      { turns: [[{ usage: { cost: charged(0.5) } }, { text: "a" }]] },
+      { storage },
+    )
+    await first.drive({ prompt: userPrompt("one") })
+    await first.dispose()
+    expect(row(storage)?.cost).toEqual({ usd: 0.5, reading: 0.5 })
+
+    const { costs, onCost } = spending()
+    const second = harness(
+      // A reopened session whose meter stands below the restored reading: a restart, so this
+      // whole reading is what has run since rather than a negative delta from $0.50.
+      { turns: [[{ usage: { cost: charged(0.2) } }, { text: "b" }]] },
+      { storage, onCost },
+    )
+    await second.drive({ prompt: conversation("one", "two") })
+    expect(costs).toEqual([0.7])
+    await second.dispose()
   })
 })
