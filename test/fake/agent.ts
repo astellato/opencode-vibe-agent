@@ -12,6 +12,8 @@
 //     "models": [{ "id": "m1", "name": "Model 1", "thinking": ["low","high"] }],
 //     "initialModels": ["m1"],        // advertised before the first model write
 //     "identity": { "id": "user-1" }, // _identity/read answer
+//     "identityByRead": [ {}, { "id": "user-1" } ], // the n-th _identity/read answer
+//     "identityGate": [null, "identity-reread"],    // hold that answer on a marker
 //     "account": { "status": "ready", "plan": { "kind": "chat", ... }, ... },
 //     "accountByModel": { "m1": { ... } },  // _account/read answer for the *current* model
 //     "failIdentity": true,           // _identity/read answers an error
@@ -362,6 +364,20 @@ interface Script {
   }>
   readonly initialModels?: readonly string[]
   readonly identity?: Record<string, unknown>
+  /**
+   * The n-th `_identity/read` of the script answers the n-th entry, and the last entry answers
+   * every read after it. Vibe answers `{}` both when its platform reads fail and when the
+   * credential was rejected and never told anyone which (§5), so only an answer that changes
+   * between reads can show a re-read that is admitted.
+   */
+  readonly identityByRead?: ReadonlyArray<NonNullable<Script["identity"]>>
+  /**
+   * Hold the n-th `_identity/read` answer until the test writes the named marker, resolved
+   * against the state directory; a `null` entry answers at once, and the last entry answers
+   * every read after it. A cancel that lands inside a re-read has nothing else on the wire to
+   * wait for, so this is what makes that window a fact instead of a race.
+   */
+  readonly identityGate?: ReadonlyArray<string | null>
   readonly account?: Record<string, unknown>
   readonly accountByModel?: Readonly<Record<string, Record<string, unknown>>>
   /**
@@ -545,6 +561,8 @@ let catalogLoaded = false
 let cancelled = false
 /** How many `_account/read` requests this process has answered, for `accountByRead`. */
 let reads = 0
+/** How many `_identity/read` requests this process has answered, for `identityByRead`. */
+let identityReads = 0
 /**
  * Whether this process has a turn to cancel. Vibe's `cancel_prompt` returns before it
  * interrupts anything while no turn is active, so a cancel that arrives too early is
@@ -1487,6 +1505,8 @@ async function handle(line: string): Promise<void> {
     }
     case "_identity/read": {
       log({ ev: "recv", method, sessionId: params.sessionId })
+      const nth = identityReads
+      identityReads += 1
       if (script.holdIdentityUntilAccount === true) {
         // The two §5 reads answer different questions, so a client that issues them together
         // has both on the wire before either answers. This holds the first answer until the
@@ -1495,13 +1515,23 @@ async function handle(line: string): Promise<void> {
         if (await waitForFile(join(stateDir, "account-read"), 2_000)) log({ ev: "identity-released" })
         else log({ ev: "identity-hold-timeout" })
       }
+      const gate = script.identityGate?.[Math.min(nth, script.identityGate.length - 1)]
+      if (gate !== undefined && gate !== null) {
+        const path = isAbsolute(gate) ? gate : join(stateDir, gate)
+        if (await waitForFile(path, 10_000)) log({ ev: "identity-gate-open", gate })
+        else log({ ev: "identity-gate-timeout", gate })
+      }
       if (script.failIdentity) {
         send({ id, error: { code: -32000, message: "identity unavailable" } })
         return
       }
+      // An answer this script states per read is what an identity re-read answers: Vibe's `{}`
+      // for a platform read that failed can be followed by the account it could read.
+      const byRead = script.identityByRead?.[Math.min(nth, script.identityByRead.length - 1)]
       send({
         id,
-        result: script.identity ?? {
+        result: byRead ??
+          script.identity ?? {
           // The live 3.2.0 shape: a personal account reports its own workspace and
           // organisation, and the display name beside the id.
           id: "user-1",

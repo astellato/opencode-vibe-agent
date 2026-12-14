@@ -1038,6 +1038,14 @@ export class Refused extends Error {
 /** Vibe can omit the budget when its billing reads fail or exceed their grace (ARCHITECTURE §5). */
 class MissingBudget extends Refused {}
 
+/**
+ * An identity answer that carries no id while the account answer beside it says the Mistral
+ * platform's reads are failing (ARCHITECTURE §5). Vibe answers `{}` for this and for a
+ * credential it never accepted (`vibe/acp/agent.py:1860`), so this is the one classification a
+ * re-read can recover from and the other two cannot.
+ */
+class UnreachableIdentity extends Refused {}
+
 /** The one refusal of a turn the fence already stopped. */
 function cancelled(): Refused {
   return new Refused("vibe-agent: the request was cancelled")
@@ -1057,6 +1065,8 @@ const SUBSCRIPTION_PLAN = "chat"
 const VIBE_KEY_SCOPE = "vibe"
 const ORGANISATION_PLAN_TITLE = "Team"
 const ACCOUNT_READS = 3
+/** §5's identity reads in one gate: the first, and the two a failing platform read earns. */
+const IDENTITY_READS = 3
 
 /**
  * What one `account/read` answer says about the allowance (§5): the share of the subscription
@@ -3539,20 +3549,41 @@ export class Sessions {
     if (entry.checkedModel === key) return
     const sessionId = entry.vibeSessionId ?? ""
     try {
-      // The two reads answer different questions — who the account is, and what allowance the
-      // session's active model runs on — so neither waits for the other (§5). They are issued
-      // together, and the identity is still required before the account answer is read, so a
-      // failure reads the same down either route. The account's rejection is taken here rather
-      // than left to the eventual await, so a turn refused on the identity does not leave one
-      // behind as an unhandled rejection.
-      const identity = client.readIdentity(sessionId)
-      const account = client.readAccount(sessionId)
-      void account.catch(() => {})
-      requireIdentity(await identity)
-      // What this turn draws on, kept for the guard and for the read that follows the turn (§5):
-      // the gate answered a question about the credential and the plan, and it hands back the
-      // allowance it read on the way, so one answer serves both.
-      this.record(entry, await this.confirmAccount(client, entry, live, sessionId, account))
+      for (let read = 1; ; read += 1) {
+        // Issue both reads together (§5); consume an early account rejection even if identity fails.
+        const identity = client.readIdentity(sessionId)
+        const account = client.readAccount(sessionId)
+        void account.catch(() => {})
+        try {
+          const answer = await identity
+          try {
+            requireIdentity(answer)
+          } catch (error) {
+            const status = (await account).status
+            if (status === "unavailable") throw new UnreachableIdentity("identity endpoint unavailable")
+            if (status === "unauthorized" || status === "missing_key") {
+              throw new Refused(
+                "vibe-agent: Vibe's identity/read answer carries no identity and the account read reports the credential " +
+                  `${status === "missing_key" ? "missing" : "rejected"} (status \`${status}\`), so the request is refused. ` +
+                  "Sign in with `vibe --setup` and retry.",
+              )
+            }
+            throw error
+          }
+          this.record(entry, await this.confirmAccount(client, entry, live, sessionId, account))
+          break
+        } catch (error) {
+          if (!(error instanceof UnreachableIdentity)) throw error
+          if (live.fenced.value) throw cancelled()
+          if (read >= IDENTITY_READS) {
+            throw new Refused(
+              "vibe-agent: Mistral's identity endpoint could not be reached, so Vibe's identity/read answer carried no " +
+                `identity; the sign-in was not rejected, ${read} attempts were made, and retrying the turn is free.`,
+            )
+          }
+          this.note("identity.reread", { sessionID: entry.sessionID, read: read + 1 })
+        }
+      }
       this.note("allowance.checked", { sessionID: entry.sessionID, model: key })
     } catch (error) {
       if (live.fenced.value) throw cancelled()
