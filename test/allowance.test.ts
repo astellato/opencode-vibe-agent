@@ -6,7 +6,7 @@
 
 import { describe, expect, test } from "bun:test"
 import { decideAllowance, requireIdentity, Refused } from "../src/acp/sessions.ts"
-import { conversation, harness, settleTurn, userPrompt, type Settled } from "./lib/harness.ts"
+import { conversation, finish, harness, settleTurn, userPrompt, waitFor, type Harness, type Settled } from "./lib/harness.ts"
 
 /** The budget every admitted fixture carries: literally `paygEnabled: false`. */
 const NO_PAYG = { usagePercentage: 12.5, resetAt: "2026-12-01T00:00:00Z", paygEnabled: false }
@@ -225,6 +225,132 @@ describe("A3 the gate runs before any prompt", () => {
     // Two gate reads and one follow read per turn: the allowance is read again after the turn
     // that spent it, and that reading never stands in for the gate.
     expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(5)
+    await h.dispose()
+  })
+})
+
+/**
+ * Vibe answers `{}` for an identity read both when its platform reads fail and when it never
+ * accepted the credential (`vibe/acp/agent.py:1860`), and only the account read beside it tells
+ * those apart (§5). Each classification's sentence is written out here, because the text is
+ * what a user acts on: one sends them to a retry, the other to `vibe --setup`.
+ */
+describe("an identity answer that carries no id", () => {
+  /** The `_identity/read` answer Vibe gives for both conditions: no id, and no reason. */
+  const NO_ID = {}
+
+  /** The id-less refusal `requireIdentity` states: what an answer nothing can classify keeps. */
+  const NO_IDENTITY = "vibe-agent: Vibe's identity/read answer carries no identity, so the request is refused"
+
+  /** The sentence a re-read bound ends on (§5): endpoint, sign-in, attempts, and the free retry. */
+  const UNREACHABLE = (attempts: number): string =>
+    "vibe-agent: Mistral's identity endpoint could not be reached, so Vibe's identity/read answer carried no " +
+    `identity; the sign-in was not rejected, ${attempts} attempts were made, and retrying the turn is free.`
+
+  /** The sentence a rejected or absent credential is refused with, which names the sign-in. */
+  const CREDENTIAL = (status: string): string =>
+    "vibe-agent: Vibe's identity/read answer carries no identity and the account read reports the credential " +
+    `${status === "missing_key" ? "missing" : "rejected"} (status \`${status}\`), so the request is refused. ` +
+    "Sign in with `vibe --setup` and retry."
+
+  /** The wire order of the gate's two reads and the prompt, which is what a re-attempt shows. */
+  const wire = (h: Harness): string[] =>
+    h
+      .entries("recv")
+      .map((entry) => String(entry.method))
+      .filter((method) => method === "_identity/read" || method === "_account/read" || method === "session/prompt")
+
+  /** How many re-attempts the gate logged, and which read each one opened. */
+  const rereads = (h: Harness): unknown[] =>
+    h.events.filter((event) => event.event === "identity.reread").map((event) => event.data?.read)
+
+  // What an empty identity can sit beside differs only in the account answer, and what each
+  // answer is refused with. The platform being unreachable is the one worth reading again.
+  const verdicts = [
+    ["unavailable", { ...CHAT, status: "unavailable" }, UNREACHABLE(3), 3],
+    ["ready", CHAT, NO_IDENTITY, 1],
+    ["unauthorized", { ...CHAT, status: "unauthorized" }, CREDENTIAL("unauthorized"), 1],
+    ["missing_key", { ...CHAT, status: "missing_key" }, CREDENTIAL("missing_key"), 1],
+  ] as const
+
+  for (const [status, account, sentence, reads] of verdicts) {
+    test(`an account that answers \`${status}\` beside an empty identity is refused with its own sentence`, async () => {
+      const h = harness({ identity: NO_ID, account, turns: [[{ text: "must not run" }]] })
+      const result = await h.settle({ prompt: userPrompt("go") })
+
+      expect(result.error).toBeInstanceOf(Refused)
+      expect(refusalText(result)).toBe(sentence)
+      // Nothing reached Vibe's model, and the refusal is the one line a surface shows (§3.11).
+      expect(h.prompts()).toHaveLength(0)
+      expect(h.notified).toEqual([refusal(sentence)])
+      // Only the unreachable answer is read again, and each re-attempt reads the pair.
+      expect(h.entries("recv").filter((entry) => entry.method === "_identity/read")).toHaveLength(reads)
+      expect(h.entries("recv").filter((entry) => entry.method === "_account/read")).toHaveLength(reads)
+      expect(rereads(h)).toEqual(reads === 1 ? [] : [2, 3])
+      await h.dispose()
+    })
+  }
+
+  test("an account read that throws beside an empty identity keeps the credential check failure", async () => {
+    const h = harness({ identity: NO_ID, failAccount: true })
+    const result = await h.settle({ prompt: userPrompt("go") })
+    expect(refusalText(result)).toContain("vibe-agent: the credential check failed, so the request is refused (")
+    expect(refusalText(result)).toContain("account unavailable")
+    expect(h.prompts()).toHaveLength(0)
+    expect(h.notified).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a re-read that reads the account admits the turn, on the pair the gate issues again", async () => {
+    const h = harness({
+      identityByRead: [NO_ID, { id: "user-1" }],
+      accountByRead: [{ ...CHAT, status: "unavailable" }, CHAT],
+      turns: [[{ text: "ok" }]],
+    })
+    expect((await h.settle({ prompt: userPrompt("go") })).error).toBeUndefined()
+    // Two attempts, each with both reads issued together, then the prompt and the reading that
+    // follows it (§5): a re-attempt repeats the pair, never the identity on its own.
+    expect(wire(h)).toEqual([
+      "_identity/read",
+      "_account/read",
+      "_identity/read",
+      "_account/read",
+      "session/prompt",
+      "_account/read",
+    ])
+    expect(rereads(h)).toEqual([2])
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.notified).toEqual([])
+    await h.dispose()
+  })
+
+  test("a cancel that lands in a re-read refuses as cancelled, and prompts nothing", async () => {
+    const h = harness(
+      {
+        identity: NO_ID,
+        account: { ...CHAT, status: "unavailable" },
+        // The re-attempt's answer is the one held: the cancel lands while it is still on its way.
+        identityGate: [null, "identity-reread"],
+        turns: [[{ text: "must not run" }]],
+      },
+      { cancelSettleMs: 100 },
+    )
+    const abort = new AbortController()
+    const turn = settleTurn(h.sessions, { prompt: userPrompt("go"), signal: abort.signal })
+    await waitFor(() =>
+      h.entries("recv").filter((entry) => entry.method === "_identity/read").length === 2 ? true : undefined,
+    )
+    abort.abort()
+    h.open("identity-reread")
+    const result = await turn
+
+    // A fenced turn is a normal stop for the host, and a cancellation is not a refusal to report.
+    expect(result.error).toBeUndefined()
+    expect(finish(result.parts)?.finishReason.raw).toBe("cancelled")
+    expect(h.notified).toEqual([])
+    expect(h.prompts()).toHaveLength(0)
+    // The cancel ended the re-reads where it landed: the bound was not spent to the end.
+    expect(h.entries("recv").filter((entry) => entry.method === "_identity/read")).toHaveLength(2)
     await h.dispose()
   })
 })
