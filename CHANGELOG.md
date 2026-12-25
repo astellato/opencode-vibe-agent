@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **A session reopened after its `vibe-acp` child retires keeps its bridged tools.** Vibe caches MCP descriptors on
+  disk keyed by the server's config, and a reopened session declared the identical entry, so the cache matched,
+  `bridge.mjs` was never spawned and the turn was refused with "the bridge did not say hello after `session/new`".
+  Every open now declares a fresh random nonce in the entry's argv, which `bridge.mjs` ignores; the socket, the
+  session binding and the token are unchanged, and the cost is one cache file per open.
+
 ## [0.5.1] — 2026-12-18
 
 ### Fixed

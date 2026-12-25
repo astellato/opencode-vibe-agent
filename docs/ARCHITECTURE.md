@@ -1131,7 +1131,12 @@ together, and a probe or removal that fails costs the sweep and never the activa
 
 That name is random for each generation and carries no
 secret, because a pipe name is listable; the name is in the bridge's argv, so a descriptor cached from an older
-generation never attaches a stale process. A listener that cannot bind is not a failed activation: it is a
+generation never attaches a stale process. Within one generation the pipe name is fixed, so every open carries a
+fresh random nonce in argv as well (`servers()`, `src/acp/bridge.ts`): Vibe caches MCP descriptors on disk
+(`~/.vibe/logs/mcp-descriptors`, 24 h TTL) keyed by the server's whole config, and two opens of the same session
+that declared an identical entry would match that cache, never spawn `bridge.mjs` and get no hello — in "opencode"
+mode the turn is then refused. The nonce makes every open's config unique, `bridge.mjs` ignores arguments it does
+not know, and the cost is one cache file per open. A listener that cannot bind is not a failed activation: it is a
 `hostTools.disabled` line naming the endpoint and the platform's error, the bridge is closed, no session declares the
 server, and the provider keeps serving ordinary requests (§2.4). What one session actually received is written once per
 Vibe session as an `info` notice — `tools.bridged <sessionID> <names>`, `(none)` when it advertises nothing — because
